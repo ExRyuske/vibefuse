@@ -475,6 +475,7 @@ fn connect(app: &App) {
             c.fx_selected = Some(0);
         }
         fx::output::refresh();
+        c.pull_fx_output();
         c.push();
     }));
     app.on_fx_toggle(handler(|c| {
@@ -482,6 +483,12 @@ fn connect(app: &App) {
         c.effects.set_enabled(on);
         c.schedule_save();
         c.push();
+        if !on && c.fx_outputs.is_empty() {
+            fx::output::refresh();
+            if c.pull_fx_output() {
+                c.push();
+            }
+        }
     }));
     app.on_fx_select(|index| {
         with(|c| {
@@ -1650,12 +1657,27 @@ impl Controller {
         }
     }
 
+    /// Takes the latest output list and stream status from `fx::output`.
+    /// Returns whether either changed.
+    fn pull_fx_output(&mut self) -> bool {
+        let (outputs, status) = (fx::output::outputs(), fx::output::status());
+        if outputs == self.fx_outputs && status == self.fx_status {
+            return false;
+        }
+        self.fx_outputs = outputs;
+        self.fx_status = status;
+        true
+    }
+
     /// Runs the effects' stream on the chosen output while they change the
     /// sound.
     fn sync_effects(&mut self) {
         let running = self.effects.active() && self.status == STATUS_CONNECTED && !self.demo;
         let output = self.settings.effects.output.as_deref().filter(|_| running);
         fx::output::set(output);
+        if !self.demo {
+            self.pull_fx_output();
+        }
         self.follow_stream();
         self.update_fx_timer();
     }
@@ -1705,19 +1727,16 @@ impl Controller {
         fx::output::tick();
         self.follow_stream();
         self.fx_ticks = self.fx_ticks.wrapping_add(1);
-        if cfg!(target_os = "macos")
-            && self.effects_page_open()
+        if self.effects_page_open()
             && self.fx_ticks.is_multiple_of(FX_OUTPUT_TICKS)
+            && (cfg!(target_os = "macos") || self.fx_outputs.is_empty())
         {
             fx::output::refresh();
         }
         if edited || closed {
             self.schedule_save();
         }
-        let (outputs, status) = (fx::output::outputs(), fx::output::status());
-        if outputs != self.fx_outputs || status != self.fx_status {
-            self.fx_outputs = outputs;
-            self.fx_status = status;
+        if self.pull_fx_output() {
             self.push();
         } else if (edited || open > 0 && self.fx_ticks.is_multiple_of(FX_FOLLOW_TICKS))
             && let Some(app) = self.app.as_ref().map(ComponentHandle::clone_strong)
@@ -1758,13 +1777,13 @@ impl Controller {
 
     /// Where the effects play, or why they do not.
     fn fx_note(&self) -> String {
-        if let Some(problem) = self
-            .fx_status
-            .problem
-            .as_ref()
-            .filter(|_| self.effects.active())
-        {
-            return tr!("The effects did not start: {}", problem);
+        if let Some(problem) = &self.fx_status.problem {
+            if self.effects.active() {
+                return tr!("The effects did not start: {}", problem);
+            }
+            if self.fx_outputs.is_empty() {
+                return problem.clone();
+            }
         }
         match (
             cfg!(target_os = "macos"),
@@ -2566,8 +2585,17 @@ mod tests {
         assert!(app.get_fx_slots().row_data(0).unwrap().bypassed);
         assert!(!app.get_fx_active());
 
+        // When no outputs could be read, the reason is shown even while off.
+        with(|c| {
+            c.fx_outputs.clear();
+            c.fx_status.problem = Some("ASIO busy".into());
+            c.push();
+        });
+        assert_eq!(app.get_fx_note(), "ASIO busy");
+
         // The output is picked from the list; a missing one stays shown.
         with(|c| {
+            c.fx_status.problem = None;
             c.fx_outputs = vec![fx::output::Output {
                 id: "phones".into(),
                 name: "Phones".into(),

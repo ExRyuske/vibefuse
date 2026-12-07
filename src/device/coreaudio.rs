@@ -487,12 +487,43 @@ pub fn set_buffer_frames(device: AudioObjectId, frames: u32) -> Result<(), Strin
 /// Channels per buffer of a device in one direction.
 pub fn stream_channels(device: AudioObjectId, scope: u32) -> Vec<u32> {
     let address = scoped(STREAM_CONFIGURATION, scope);
-    let words: Option<Vec<u64>> = read_array(device, address);
-    let Some(words) = words else {
+    let mut size = 0u32;
+    // SAFETY: valid address and out-pointer for the size query.
+    let status =
+        unsafe { AudioObjectGetPropertyDataSize(device, &address, 0, ptr::null(), &mut size) };
+    let mut bytes = size as usize;
+    if status != 0 || bytes < size_of::<u32>() {
         return Vec::new();
+    }
+    let mut words = vec![0u64; bytes.div_ceil(size_of::<u64>())];
+    // SAFETY: `words` is aligned for `AudioBufferList` and holds `size` bytes.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &address,
+            0,
+            ptr::null(),
+            &mut size,
+            words.as_mut_ptr().cast(),
+        )
     };
+    bytes = (size as usize).min(words.len() * size_of::<u64>());
+    if status != 0 || bytes < size_of::<u32>() {
+        return Vec::new();
+    }
     let list = words.as_ptr().cast::<AudioBufferList>();
-    // SAFETY: CoreAudio filled in a buffer list of the size it reported.
+    // SAFETY: `count` was initialized within `bytes`.
+    let count = unsafe { (*list).count } as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let needed = count
+        .checked_mul(size_of::<AudioBuffer>())
+        .and_then(|n| n.checked_add(std::mem::offset_of!(AudioBufferList, buffers)));
+    if needed.is_none_or(|n| n > bytes) {
+        return Vec::new();
+    }
+    // SAFETY: CoreAudio filled in a buffer list of `count` buffers inside `words`.
     unsafe { AudioBufferList::buffers(list) }
         .iter()
         .map(|buffer| buffer.channels)

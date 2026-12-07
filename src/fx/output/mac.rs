@@ -113,10 +113,11 @@ fn run() {
     let mut retry: Option<Instant> = None;
     // What the last round worked on: anything else is new.
     let mut seen: Option<String> = None;
+    let mut listed = false;
     loop {
         let (wanted, refresh) = {
             let mut shared = shared();
-            if !shared.refresh && shared.wanted == seen {
+            if listed && !shared.refresh && shared.wanted == seen {
                 shared = WAKE
                     .wait_timeout(shared, LOOK)
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -125,9 +126,10 @@ fn run() {
             (shared.wanted.clone(), std::mem::take(&mut shared.refresh))
         };
         seen = wanted.clone();
-        if refresh {
+        if refresh || !listed {
             let outputs = list();
             shared().outputs = outputs;
+            listed = true;
         }
         if running
             .as_ref()

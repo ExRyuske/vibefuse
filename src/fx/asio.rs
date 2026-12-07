@@ -325,6 +325,17 @@ impl Driver {
             info.sample_type,
         ))
     }
+
+    fn output_pairs(&self, count: usize) -> Result<Vec<(usize, String)>> {
+        let names: Vec<String> = (0..count)
+            .map(|c| self.channel(c, false).map(|(name, _)| name))
+            .collect::<Result<_>>()?;
+        Ok(names
+            .chunks(2)
+            .enumerate()
+            .map(|(pair, names)| (pair * 2, names.join(" / ")))
+            .collect())
+    }
 }
 
 impl Drop for Driver {
@@ -505,6 +516,7 @@ pub struct Stream {
     driver: Driver,
     context: *mut Context,
     rate: f64,
+    outputs: Vec<(usize, String)>,
 }
 
 /// Input 1.
@@ -518,6 +530,7 @@ impl Stream {
         if inputs == INPUT || first >= outputs {
             return Err(format!("{}: no such output", driver.name));
         }
+        let output_pairs = driver.output_pairs(outputs)?;
         let pair: Vec<usize> = (first..outputs.min(first + 2)).collect();
         let rate = driver.sample_rate()?;
         let frames = driver.preferred_buffer()?;
@@ -580,11 +593,17 @@ impl Stream {
             driver,
             context,
             rate,
+            outputs: output_pairs,
         })
     }
 
     pub fn rate(&self) -> f64 {
         self.rate
+    }
+
+    /// The driver's outputs in pairs, read when the stream started.
+    pub fn outputs(&self) -> &[(usize, String)] {
+        &self.outputs
     }
 
     /// The driver wants the stream made again (its buffer size or rate
@@ -622,14 +641,7 @@ impl Drop for Stream {
 pub fn outputs() -> Result<Vec<(usize, String)>> {
     let driver = Driver::open()?;
     let (_, outputs) = driver.channels()?;
-    let names: Vec<String> = (0..outputs)
-        .map(|c| driver.channel(c, false).map(|(name, _)| name))
-        .collect::<Result<_>>()?;
-    Ok(names
-        .chunks(2)
-        .enumerate()
-        .map(|(pair, names)| (pair * 2, names.join(" / ")))
-        .collect())
+    driver.output_pairs(outputs)
 }
 
 /// The driver's channels, for `vibefuse --dump`.
