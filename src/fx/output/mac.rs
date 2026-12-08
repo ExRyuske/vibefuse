@@ -29,8 +29,13 @@ const BUFFER_FRAMES: u32 = 128;
 const DRIFT_QUALITY: i32 = 0x40;
 /// How often the devices are looked at.
 const LOOK: Duration = Duration::from_secs(1);
-/// Pause before trying again after the stream failed to start.
-const RETRY: Duration = Duration::from_secs(5);
+/// Pauses before trying again after the stream failed to start (booting up,
+/// or a device is not ready yet).
+const RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
 
 #[derive(Default)]
 struct Shared {
@@ -111,6 +116,7 @@ fn list() -> Vec<Output> {
 fn run() {
     let mut running: Option<Running> = None;
     let mut retry: Option<Instant> = None;
+    let mut failures = 0usize;
     // What the last round worked on: anything else is new.
     let mut seen: Option<String> = None;
     let mut listed = false;
@@ -137,9 +143,11 @@ fn run() {
         {
             running = None;
             retry = None;
+            failures = 0;
         }
         let Some(uid) = wanted else {
             retry = None;
+            failures = 0;
             shared().status = Status::default();
             continue;
         };
@@ -151,13 +159,16 @@ fn run() {
                 let rate = started.rate;
                 running = Some(started);
                 retry = None;
+                failures = 0;
                 Status {
                     rate: Some(rate),
                     problem: None,
                 }
             }
             Err(problem) => {
-                retry = Some(Instant::now() + RETRY);
+                let delay = RETRIES[failures.min(RETRIES.len() - 1)];
+                failures = failures.saturating_add(1);
+                retry = Some(Instant::now() + delay);
                 Status {
                     rate: None,
                     problem: Some(problem),

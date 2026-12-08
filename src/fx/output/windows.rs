@@ -7,9 +7,18 @@ use std::time::{Duration, Instant};
 use super::{Output, Status};
 use crate::fx::asio::{self, Stream};
 
-/// Pause before trying again after the stream failed to start (another
-/// program may hold the driver).
-const RETRY: Duration = Duration::from_secs(10);
+/// Pauses before trying again after the stream failed to start (booting up,
+/// or another program holds the driver).
+const RETRIES: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+fn retry_delay(failures: usize) -> Duration {
+    RETRIES[failures.min(RETRIES.len() - 1)]
+}
 
 #[derive(Default)]
 struct State {
@@ -18,6 +27,7 @@ struct State {
     outputs: Vec<Output>,
     problem: Option<String>,
     retry: Option<Instant>,
+    failures: usize,
 }
 
 thread_local! {
@@ -40,6 +50,7 @@ impl State {
             self.wanted = output.map(str::to_owned);
             self.stream = None;
             self.retry = None;
+            self.failures = 0;
             if self.wanted.is_none() {
                 self.problem = None;
             }
@@ -62,10 +73,12 @@ impl State {
                 self.stream = Some(stream);
                 self.problem = None;
                 self.retry = None;
+                self.failures = 0;
             }
             Err(error) => {
                 self.problem = Some(error);
-                self.retry = Some(Instant::now() + RETRY);
+                self.retry = Some(Instant::now() + retry_delay(self.failures));
+                self.failures = self.failures.saturating_add(1);
             }
         }
     }
@@ -81,6 +94,7 @@ pub fn tick() {
         if state.stream.as_ref().is_some_and(Stream::needs_restart) {
             state.stream = None;
             state.retry = None;
+            state.failures = 0;
         }
         state.apply();
     });
@@ -154,5 +168,20 @@ mod tests {
         state.wanted = Some("0".to_owned());
         state.set(None);
         assert_eq!(state.problem, None);
+    }
+
+    #[test]
+    fn retry_delays_step_up_to_cap() {
+        let got: Vec<Duration> = (0..=4).map(retry_delay).collect();
+        assert_eq!(
+            got,
+            [
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            ]
+        );
     }
 }

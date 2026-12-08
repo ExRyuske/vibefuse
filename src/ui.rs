@@ -28,6 +28,7 @@ use crate::i18n::{self, Language};
 use crate::settings::presets::{self, Snapshot};
 use crate::settings::{self, Accent, FirmwareCheck, Settings};
 use crate::tr;
+use crate::update;
 use crate::virtual_devices::{self, State as DevicesState};
 
 slint::include_modules!();
@@ -179,10 +180,13 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
     if start != Start::Tray {
         show_window();
     }
-    // Plug-ins load once the event loop runs: some want it there.
-    Timer::single_shot(Duration::ZERO, || {
-        with(Controller::load_effects);
-    });
+    // Plug-ins load once the event loop runs when effects are active at start;
+    // otherwise opening the Effects page loads them on demand.
+    if with(|c| c.effects_needed_at_start()).unwrap_or(false) {
+        Timer::single_shot(Duration::ZERO, || {
+            with(Controller::load_effects);
+        });
+    }
     // AppKit sets up its own Apple Event handlers while launching.
     #[cfg(target_os = "macos")]
     Timer::single_shot(Duration::ZERO, || {
@@ -335,6 +339,12 @@ fn connect(app: &App) {
             c.fail(error);
         }
     }));
+    app.on_check_app_update(handler(Controller::check_app_update));
+    app.on_open_app_update_page(handler(|c| {
+        if let Err(error) = update::open_page() {
+            c.fail(error);
+        }
+    }));
     app.on_toggle_asio_safe(handler(|c| {
         if let Some(asio) = c.asio.clone() {
             c.set_asio(asio.size, !asio.safe_mode);
@@ -471,6 +481,7 @@ fn connect(app: &App) {
     });
 
     app.on_fx_opened(handler(|c| {
+        c.load_effects();
         if c.fx_selected.is_none() && !c.effects.slots().is_empty() {
             c.fx_selected = Some(0);
         }
@@ -626,7 +637,7 @@ fn source_of(index: i32) -> Option<usize> {
     index_of(index).filter(|&i| i < sls::SOURCES)
 }
 
-enum FirmwareState {
+enum UpdateState {
     Unknown,
     Checking,
     Known(Version),
@@ -763,7 +774,8 @@ struct Controller {
     /// The outputs to pick from, and how the stream does, as last shown.
     fx_outputs: Vec<fx::output::Output>,
     fx_status: fx::output::Status,
-    firmware: FirmwareState,
+    firmware: UpdateState,
+    app_update: UpdateState,
     message: Option<(String, Instant)>,
     unsaved: bool,
     save_timer: Timer,
@@ -879,7 +891,8 @@ impl Controller {
             fx_timer_period: Duration::ZERO,
             fx_outputs: Vec::new(),
             fx_status: fx::output::Status::default(),
-            firmware: FirmwareState::Unknown,
+            firmware: UpdateState::Unknown,
+            app_update: UpdateState::Unknown,
             message: None,
             unsaved: false,
             save_timer: Timer::default(),
@@ -1091,7 +1104,7 @@ impl Controller {
 
     /// Uses the last check, or asks Arturia again once a day.
     fn firmware_on_connect(&mut self) {
-        if matches!(self.firmware, FirmwareState::Checking) {
+        if matches!(self.firmware, UpdateState::Checking) {
             return;
         }
         let cached = self.settings.firmware.as_ref().and_then(|check| {
@@ -1099,7 +1112,7 @@ impl Controller {
             fresh.then(|| Version::parse(&check.latest)).flatten()
         });
         match cached {
-            Some(latest) => self.firmware = FirmwareState::Known(latest),
+            Some(latest) => self.firmware = UpdateState::Known(latest),
             // The demo never goes online by itself.
             None if !self.demo => self.check_firmware(),
             None => {}
@@ -1107,10 +1120,10 @@ impl Controller {
     }
 
     fn check_firmware(&mut self) {
-        if matches!(self.firmware, FirmwareState::Checking) {
+        if matches!(self.firmware, UpdateState::Checking) {
             return;
         }
-        self.firmware = FirmwareState::Checking;
+        self.firmware = UpdateState::Checking;
         std::thread::spawn(move || {
             let result = firmware::fetch_latest();
             let _ = slint::invoke_from_event_loop(move || {
@@ -1123,7 +1136,7 @@ impl Controller {
     fn on_firmware(&mut self, result: Result<Version, String>) {
         match result {
             Ok(latest) => {
-                self.firmware = FirmwareState::Known(latest);
+                self.firmware = UpdateState::Known(latest);
                 self.settings.firmware = Some(FirmwareCheck {
                     checked_at: unix_now(),
                     latest: latest.to_string(),
@@ -1136,7 +1149,7 @@ impl Controller {
                     self.notify(tr!("Firmware {} is available. See Settings.", latest));
                 }
             }
-            Err(error) => self.firmware = FirmwareState::Failed(error),
+            Err(error) => self.firmware = UpdateState::Failed(error),
         }
         self.push();
     }
@@ -1145,9 +1158,9 @@ impl Controller {
     fn firmware_text(&self) -> (String, bool) {
         let installed = self.installed_firmware();
         match (&self.firmware, installed) {
-            (FirmwareState::Checking, _) => (tr!("Checking Arturia's website…"), false),
-            (FirmwareState::Failed(error), _) => (tr!("Couldn't check: {}", error), false),
-            (FirmwareState::Known(latest), Some(installed)) if *latest > installed => (
+            (UpdateState::Checking, _) => (tr!("Checking Arturia's website…"), false),
+            (UpdateState::Failed(error), _) => (tr!("Couldn't check: {}", error), false),
+            (UpdateState::Known(latest), Some(installed)) if *latest > installed => (
                 tr!(
                     "Version {} is available, you have {}. Update it with Arturia's software.",
                     latest,
@@ -1155,12 +1168,59 @@ impl Controller {
                 ),
                 true,
             ),
-            (FirmwareState::Known(_), Some(installed)) => {
+            (UpdateState::Known(_), Some(installed)) => {
                 (tr!("Version {} is up to date.", installed), false)
             }
-            (FirmwareState::Known(latest), None) => (tr!("Latest version: {}.", latest), false),
-            (FirmwareState::Unknown, Some(installed)) => (tr!("Version {}.", installed), false),
-            (FirmwareState::Unknown, None) => (tr!("Not checked yet."), false),
+            (UpdateState::Known(latest), None) => (tr!("Latest version: {}.", latest), false),
+            (UpdateState::Unknown, Some(installed)) => (tr!("Version {}.", installed), false),
+            (UpdateState::Unknown, None) => (tr!("Not checked yet."), false),
+        }
+    }
+
+    fn check_app_update(&mut self) {
+        if matches!(self.app_update, UpdateState::Checking) {
+            return;
+        }
+        self.app_update = UpdateState::Checking;
+        std::thread::spawn(move || {
+            let result = update::fetch_latest();
+            let _ = slint::invoke_from_event_loop(move || {
+                with(|c| c.on_app_update(result));
+            });
+        });
+        self.push();
+    }
+
+    fn on_app_update(&mut self, result: Result<Version, String>) {
+        match result {
+            Ok(latest) => {
+                self.app_update = UpdateState::Known(latest);
+                if update::current().is_some_and(|installed| latest > installed) {
+                    self.notify(tr!("VibeFuse {} is available. See Settings.", latest));
+                }
+            }
+            Err(error) => self.app_update = UpdateState::Failed(error),
+        }
+        self.push();
+    }
+
+    /// Status line of the VibeFuse update check and whether a newer release is out.
+    fn app_update_text(&self) -> (String, bool) {
+        let installed = update::current();
+        match (&self.app_update, installed) {
+            (UpdateState::Checking, _) => (tr!("Checking GitHub…"), false),
+            (UpdateState::Failed(error), _) => (tr!("Couldn't check: {}", error), false),
+            (UpdateState::Known(latest), Some(installed)) if *latest > installed => {
+                (tr!("Version {} is available.", latest), true)
+            }
+            (UpdateState::Known(_), Some(installed)) => {
+                (tr!("Version {} is up to date.", installed), false)
+            }
+            (UpdateState::Known(latest), None) => (tr!("Latest version: {}.", latest), false),
+            (UpdateState::Unknown, _) => (
+                tr!("Free software under the GPL 3.0. Not affiliated with Arturia."),
+                false,
+            ),
         }
     }
 
@@ -1490,7 +1550,7 @@ impl Controller {
             } else {
                 tr!("SN {} · firmware {}", info.serial, info.firmware)
             };
-            if let (true, FirmwareState::Known(latest)) = (update, &self.firmware) {
+            if let (true, UpdateState::Known(latest)) = (update, &self.firmware) {
                 detail = format!("{detail} · {}", tr!("{} available", latest));
             }
             app.set_device_detail(detail.into());
@@ -1498,7 +1558,11 @@ impl Controller {
         app.set_live(self.live);
         app.set_firmware_text(firmware_text.into());
         app.set_firmware_update(update);
-        app.set_firmware_busy(matches!(self.firmware, FirmwareState::Checking));
+        app.set_firmware_busy(matches!(self.firmware, UpdateState::Checking));
+        let (app_update_text, app_update) = self.app_update_text();
+        app.set_app_update_text(app_update_text.into());
+        app.set_app_update(app_update);
+        app.set_app_update_busy(matches!(self.app_update, UpdateState::Checking));
 
         app.set_inst(self.inputs.inst);
         app.set_phantom(self.inputs.phantom);
@@ -1628,7 +1692,15 @@ const FX_OUTPUT_TICKS: u32 = 10;
 
 /// The effects on Input 1.
 impl Controller {
+    fn effects_needed_at_start(&self) -> bool {
+        let saved = &self.settings.effects;
+        saved.enabled && saved.chain.iter().any(|entry| !entry.bypassed)
+    }
+
     fn load_effects(&mut self) {
+        if self.fx_loaded {
+            return;
+        }
         let saved = self.settings.effects.clone();
         self.effects.folders = saved.folders;
         self.effects.load(&saved.chain);
@@ -2674,6 +2746,55 @@ mod tests {
         with(|c| c.on_firmware(Ok(Version::parse("1.5.0").unwrap())));
         assert!(!app.get_firmware_update());
         assert!(app.get_firmware_text().contains("up to date"));
+    }
+
+    #[test]
+    fn newer_app_version_is_announced() {
+        let (app, _rx) = setup();
+        app.set_settings_open(true);
+        assert!(control(&app, "Check for updates").is_some());
+        assert!(app.get_app_update_text().contains("GPL 3.0"));
+        with(|c| c.on_app_update(Ok(Version::parse("99.0.0").unwrap())));
+        assert!(app.get_app_update());
+        assert!(app.get_app_update_text().contains("99.0.0"));
+        assert!(app.get_message().contains("99.0.0"));
+        assert!(control(&app, "Download…").is_some());
+        with(|c| c.on_app_update(Ok(update::current().unwrap())));
+        assert!(!app.get_app_update());
+        assert!(app.get_app_update_text().contains("up to date"));
+        with(|c| c.on_app_update(Err("offline".into())));
+        assert!(!app.get_app_update());
+        assert_eq!(app.get_app_update_text(), "Couldn't check: offline");
+    }
+
+    #[test]
+    fn effects_only_load_at_start_when_active() {
+        let (_app, _rx) = setup();
+        assert_eq!(with(|c| c.effects_needed_at_start()), Some(false));
+
+        let entry = fx::Entry {
+            format: fx::Format::Ladspa,
+            path: PathBuf::from("plugin.so"),
+            uid: "1".into(),
+            name: "Plugin".into(),
+            bypassed: false,
+            params: Vec::new(),
+            state: String::new(),
+        };
+        with(|c| {
+            c.settings.effects.chain.push(entry);
+            c.settings.effects.enabled = false;
+        });
+        assert_eq!(with(|c| c.effects_needed_at_start()), Some(false));
+
+        with(|c| {
+            c.settings.effects.enabled = true;
+            c.settings.effects.chain[0].bypassed = true;
+        });
+        assert_eq!(with(|c| c.effects_needed_at_start()), Some(false));
+
+        with(|c| c.settings.effects.chain[0].bypassed = false);
+        assert_eq!(with(|c| c.effects_needed_at_start()), Some(true));
     }
 
     #[test]

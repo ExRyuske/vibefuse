@@ -12,6 +12,7 @@ mod fx;
 mod i18n;
 mod settings;
 mod ui;
+mod update;
 mod virtual_devices;
 
 use std::process::ExitCode;

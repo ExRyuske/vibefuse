@@ -49,26 +49,39 @@ pub fn latest_in(page: &str) -> Option<Version> {
 
 /// Asks Arturia's website for the newest firmware. Blocks for a few seconds.
 pub fn fetch_latest() -> Result<Version, String> {
-    let page = platform::fetch(RESOURCES_PAGE)?;
+    let page = fetch_text(RESOURCES_PAGE, &tr!("Arturia's website did not answer"))?;
     latest_in(&page).ok_or_else(|| tr!("Arturia's page lists no MiniFuse 1 firmware"))
 }
 
 /// Opens the download page in the browser.
 pub fn open_page() -> Result<(), String> {
-    platform::open(RESOURCES_PAGE).map_err(|error| tr!("Couldn't open the browser: {}", error))
+    open_url(RESOURCES_PAGE)
+}
+
+pub(crate) fn fetch_text(url: &str, unreachable: &str) -> Result<String, String> {
+    platform::fetch(url, unreachable)
+}
+
+pub(crate) fn open_url(url: &str) -> Result<(), String> {
+    platform::open(url).map_err(|error| tr!("Couldn't open the browser: {}", error))
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
     use std::process::{Command, Stdio};
 
-    use crate::tr;
-
     const TIMEOUT_SECONDS: &str = "20";
 
-    pub fn fetch(url: &str) -> Result<String, String> {
+    pub fn fetch(url: &str, unreachable: &str) -> Result<String, String> {
         let output = Command::new("curl")
-            .args(["-fsSL", "--max-time", TIMEOUT_SECONDS, url])
+            .args([
+                "-fsSL",
+                "--max-time",
+                TIMEOUT_SECONDS,
+                "-A",
+                concat!("VibeFuse/", env!("CARGO_PKG_VERSION")),
+                url,
+            ])
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .output()
@@ -76,7 +89,7 @@ mod platform {
         if !output.status.success() {
             let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             return Err(if reason.is_empty() {
-                tr!("Arturia's website did not answer")
+                unreachable.to_owned()
             } else {
                 reason
             });
@@ -114,8 +127,6 @@ mod platform {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    use crate::tr;
-
     /// For each step: finding the host, connecting, sending, receiving.
     const TIMEOUT_MS: i32 = 20_000;
 
@@ -124,26 +135,27 @@ mod platform {
     }
 
     /// Why the last WinHTTP call failed; its codes have no system message.
-    fn failure() -> String {
+    fn failure(unreachable: &str) -> String {
         // SAFETY: plain Win32 call.
         let code = unsafe { GetLastError() };
-        format!(
-            "{} (WinHTTP {code})",
-            tr!("Arturia's website did not answer")
-        )
+        format!("{unreachable} (WinHTTP {code})")
     }
 
-    fn checked(ok: i32) -> Result<(), String> {
-        if ok != 0 { Ok(()) } else { Err(failure()) }
+    fn checked(ok: i32, unreachable: &str) -> Result<(), String> {
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(failure(unreachable))
+        }
     }
 
     /// A WinHTTP handle, closed when dropped.
     struct Handle(*mut c_void);
 
     impl Handle {
-        fn new(raw: *mut c_void) -> Result<Self, String> {
+        fn new(raw: *mut c_void, unreachable: &str) -> Result<Self, String> {
             if raw.is_null() {
-                Err(failure())
+                Err(failure(unreachable))
             } else {
                 Ok(Self(raw))
             }
@@ -158,7 +170,7 @@ mod platform {
     }
 
     /// GETs an `https://` address; redirects are followed.
-    pub fn fetch(url: &str) -> Result<String, String> {
+    pub fn fetch(url: &str, unreachable: &str) -> Result<String, String> {
         let rest = url.strip_prefix("https://").ok_or("not an HTTPS address")?;
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let agent = wide(concat!("VibeFuse/", env!("CARGO_PKG_VERSION")));
@@ -167,51 +179,57 @@ mod platform {
         // SAFETY: WinHTTP's calls in their documented order; the strings and
         // buffers outlive the calls, the handles close in reverse order.
         unsafe {
-            let session = Handle::new(WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                ptr::null(),
-                ptr::null(),
-                0,
-            ))?;
-            checked(WinHttpSetTimeouts(
-                session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS,
-            ))?;
-            let connection = Handle::new(WinHttpConnect(
-                session.0,
-                host.as_ptr(),
-                INTERNET_DEFAULT_HTTPS_PORT,
-                0,
-            ))?;
-            let request = Handle::new(WinHttpOpenRequest(
-                connection.0,
-                verb.as_ptr(),
-                path.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                accept.as_ptr(),
-                WINHTTP_FLAG_SECURE,
-            ))?;
-            checked(WinHttpSendRequest(
-                request.0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                0,
-                0,
-                0,
-            ))?;
-            checked(WinHttpReceiveResponse(request.0, ptr::null_mut()))?;
+            let session = Handle::new(
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                ),
+                unreachable,
+            )?;
+            checked(
+                WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS),
+                unreachable,
+            )?;
+            let connection = Handle::new(
+                WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0),
+                unreachable,
+            )?;
+            let request = Handle::new(
+                WinHttpOpenRequest(
+                    connection.0,
+                    verb.as_ptr(),
+                    path.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    accept.as_ptr(),
+                    WINHTTP_FLAG_SECURE,
+                ),
+                unreachable,
+            )?;
+            checked(
+                WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0),
+                unreachable,
+            )?;
+            checked(
+                WinHttpReceiveResponse(request.0, ptr::null_mut()),
+                unreachable,
+            )?;
             let mut status = 0u32;
             let mut size = size_of::<u32>() as u32;
-            checked(WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                ptr::null(),
-                (&raw mut status).cast(),
-                &mut size,
-                ptr::null_mut(),
-            ))?;
+            checked(
+                WinHttpQueryHeaders(
+                    request.0,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&raw mut status).cast(),
+                    &mut size,
+                    ptr::null_mut(),
+                ),
+                unreachable,
+            )?;
             if !(200..300).contains(&status) {
                 return Err(format!("HTTP {status}"));
             }
@@ -219,12 +237,15 @@ mod platform {
             let mut chunk = [0u8; 16 * 1024];
             loop {
                 let mut read = 0u32;
-                checked(WinHttpReadData(
-                    request.0,
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len() as u32,
-                    &mut read,
-                ))?;
+                checked(
+                    WinHttpReadData(
+                        request.0,
+                        chunk.as_mut_ptr().cast(),
+                        chunk.len() as u32,
+                        &mut read,
+                    ),
+                    unreachable,
+                )?;
                 if read == 0 {
                     break;
                 }

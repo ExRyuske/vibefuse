@@ -1674,6 +1674,9 @@ export component App inherits Window {
     in property <string> autostart-text;
     in property <bool> autostart;
     in property <string> version;
+    in property <string> app-update-text;
+    in property <bool> app-update;
+    in property <bool> app-update-busy;
 
     // Effects on Input 1
     in-out property <bool> effects-open;
@@ -1720,6 +1723,8 @@ export component App inherits Window {
     callback leave-storage();
     callback check-firmware();
     callback open-firmware-page();
+    callback check-app-update();
+    callback open-app-update-page();
     callback asio-size-selected(int);
     callback toggle-asio-safe();
     callback install-devices();
@@ -2008,7 +2013,29 @@ export component App inherits Window {
 
                 SettingRow {
                     title: "VibeFuse " + root.version;
-                    detail: @tr("Free software under the GPL 3.0. Not affiliated with Arturia.");
+                    detail: root.app-update-text;
+
+                    if root.app-update: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("Download…");
+                            primary: true;
+                            clicked => {
+                                root.open-app-update-page();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: root.app-update-busy ? @tr("Checking…") : @tr("Check for updates");
+                            enabled: !root.app-update-busy;
+                            clicked => {
+                                root.check-app-update();
+                            }
+                        }
+                    }
                 }
             }
         }

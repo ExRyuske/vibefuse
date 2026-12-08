@@ -428,3 +428,21 @@ msgstr "Выберите, куда выводить эффекты. Out 3/4 во
 
 msgid "While the effects are on, VibeFuse holds the ASIO driver: other programs cannot use it. Out 3/4 come back in the mixer as Virtual 3/4."
 msgstr "Пока эффекты включены, VibeFuse занимает драйвер ASIO, и другие программы не могут им пользоваться. Out 3/4 возвращаются в микшер как Virtual 3/4."
+
+msgid "Check for updates"
+msgstr "Проверить обновления"
+
+msgid "Checking GitHub…"
+msgstr "Проверяю GitHub…"
+
+msgid "GitHub did not answer"
+msgstr "GitHub не ответил"
+
+msgid "GitHub lists no VibeFuse release"
+msgstr "На GitHub нет релиза VibeFuse"
+
+msgid "Version {} is available."
+msgstr "Доступна версия {}."
+
+msgid "VibeFuse {} is available. See Settings."
+msgstr "Доступен VibeFuse {}. Подробности в настройках."
