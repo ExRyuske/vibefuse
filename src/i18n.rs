@@ -72,6 +72,12 @@ pub fn set(language: Language) {
     let _ = slint::select_bundled_translation(code);
 }
 
+/// Applies the currently selected language to Slint once a component exists.
+pub fn sync() {
+    let code = if is_russian() { "ru" } else { "en" };
+    let _ = slint::select_bundled_translation(code);
+}
+
 pub fn is_russian() -> bool {
     #[cfg(test)]
     return TEST_RUSSIAN.with(std::cell::Cell::get);

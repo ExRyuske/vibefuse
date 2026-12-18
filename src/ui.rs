@@ -165,18 +165,13 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
     let language = with(|c| c.settings.language).unwrap_or_default();
     i18n::set(language);
 
-    let tray = Tray::new()?;
-    // Slint picks the system's language by itself; a choice in the settings
-    // wins once a component exists.
+    let tray = TrayHandle::new(show_window, hide_window, quit_app)?;
+    // On non-Windows targets, `Tray::new()` creates the first Slint component
+    // and Slint initializes its bundled translations there; re-apply the user's
+    // choice afterwards. On Windows, `show_window()` calls `i18n::sync()` after
+    // `App::new()` creates the first Slint component.
     i18n::set(language);
-    tray.set_monochrome(cfg!(target_os = "macos"));
-    tray.on_open_window(show_window);
-    tray.on_hide_window(hide_window);
-    tray.on_quit(|| {
-        with(Controller::flush);
-        let _ = slint::quit_event_loop();
-    });
-    with(|c| c.tray = Some(tray.clone_strong()));
+    with(|c| c.tray = Some(tray.clone()));
     if start != Start::Tray {
         show_window();
     }
@@ -194,9 +189,72 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
     });
 
     slint::run_event_loop_until_quit()?;
-    with(Controller::flush);
+    with(|c| {
+        c.flush();
+        c.tray = None;
+    });
     drop(tray);
     Ok(())
+}
+
+struct TrayHandle {
+    #[cfg(windows)]
+    inner: Rc<crate::desktop::tray::WindowsTray>,
+    #[cfg(not(windows))]
+    inner: Tray,
+}
+
+impl Clone for TrayHandle {
+    fn clone(&self) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                inner: Rc::clone(&self.inner),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {
+                inner: self.inner.clone_strong(),
+            }
+        }
+    }
+}
+
+impl TrayHandle {
+    fn new(on_open: fn(), on_hide: fn(), on_quit: fn()) -> Result<Self, slint::PlatformError> {
+        #[cfg(windows)]
+        {
+            let tray = crate::desktop::tray::WindowsTray::new(on_open, on_hide, on_quit)
+                .map_err(slint::PlatformError::Other)?;
+            Ok(Self {
+                inner: Rc::new(tray),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let tray = Tray::new()?;
+            tray.set_monochrome(cfg!(target_os = "macos"));
+            tray.on_open_window(on_open);
+            tray.on_hide_window(on_hide);
+            tray.on_quit(on_quit);
+            Ok(Self { inner: tray })
+        }
+    }
+
+    fn set_window_open(&self, open: bool) {
+        self.inner.set_window_open(open);
+    }
+
+    #[cfg(windows)]
+    fn ensure_present(&self) {
+        self.inner.ensure_present();
+    }
+}
+
+fn quit_app() {
+    with(Controller::flush);
+    let _ = slint::quit_event_loop();
 }
 
 /// macOS: started in the tray, the app comes up without a Dock icon and
@@ -236,16 +294,83 @@ fn show_window() {
                     return;
                 }
             };
+            i18n::sync();
             connect(&app);
             with(|c| c.attach(app.clone_strong()));
             app
         }
     };
+    if app.window().is_minimized() {
+        app.window().set_minimized(false);
+    }
     if let Err(error) = app.show() {
         eprintln!("the window did not open: {error}");
+        return;
     }
     #[cfg(target_os = "macos")]
     crate::desktop::dock::show_in_dock(true);
+    #[cfg(windows)]
+    with(|c| {
+        if let Some(tray) = &c.tray {
+            tray.ensure_present();
+        }
+    });
+    bring_to_front(&app);
+}
+
+/// Raises the window above other windows, waiting until winit creates it if
+/// newly opened.
+fn bring_to_front(app: &App) {
+    use slint::winit_030::WinitWindowAccessor;
+
+    if app.window().with_winit_window(raise_winit_window).is_some() {
+        return;
+    }
+    let weak = app.as_weak();
+    let _ = slint::spawn_local(async move {
+        let window = {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            match app.window().winit_window().await {
+                Ok(window) => window,
+                Err(_) => return,
+            }
+        };
+        if weak.upgrade().is_some() && with(|c| c.app.is_some()).unwrap_or(false) {
+            raise_winit_window(&window);
+        }
+        // Release the Arc immediately: holding a winit::Window keeps it visible
+        // if Slint hides it while a reference still exists.
+        drop(window);
+    });
+}
+
+fn raise_winit_window(window: &slint::winit_030::winit::window::Window) {
+    if window.is_minimized().unwrap_or(false) {
+        window.set_minimized(false);
+    }
+    #[cfg(windows)]
+    {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            crate::desktop::window::bring_to_front(win32.hwnd.get() as _);
+            return;
+        }
+        window.focus_window();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::desktop::dock::show_in_dock(true);
+        window.focus_window();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        window.focus_window();
+    }
 }
 
 /// Hides the window from the tray menu, as if it was closed.
@@ -262,6 +387,12 @@ fn close_window() {
     if let Some(Some(app)) = with(Controller::detach) {
         Timer::single_shot(Duration::ZERO, move || drop(app));
     }
+    #[cfg(windows)]
+    with(|c| {
+        if let Some(tray) = &c.tray {
+            tray.ensure_present();
+        }
+    });
     #[cfg(target_os = "macos")]
     crate::desktop::dock::show_in_dock(false);
 }
@@ -544,6 +675,18 @@ fn connect(app: &App) {
             c.push();
         });
     });
+    app.on_fx_reorder(|from, to| {
+        with(|c| {
+            if let (Some(from), Some(to)) = (index_of(from), index_of(to))
+                && c.effects.move_slot(from, to)
+            {
+                c.fx_selected = Some(to);
+                c.fx_adding = false;
+                c.schedule_save();
+                c.push();
+            }
+        });
+    });
     app.on_fx_remove(|index| {
         with(|c| {
             if let Some(i) = index_of(index) {
@@ -715,7 +858,7 @@ fn after_fader(db: f32, source: &sls::Source) -> f32 {
 struct Controller {
     /// The window, while it is open.
     app: Option<App>,
-    tray: Option<Tray>,
+    tray: Option<TrayHandle>,
     commands: Sender<Command>,
     demo: bool,
     settings: Settings,
@@ -2699,6 +2842,54 @@ mod tests {
     }
 
     #[test]
+    fn effects_can_be_reordered() {
+        let _turn = fx::rack::tests::TURN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (app, _rx) = setup();
+        let entry = |name: &str| fx::Entry {
+            format: fx::Format::Vst3,
+            path: PathBuf::from(format!("/nowhere/{name}.vst3")),
+            uid: "00".repeat(16),
+            name: name.into(),
+            bypassed: false,
+            params: Vec::new(),
+            state: String::new(),
+        };
+        with(|c| {
+            c.effects
+                .load(&[entry("EQ"), entry("Compressor"), entry("Limiter")]);
+            c.fx_loaded = true;
+            c.fx_selected = Some(0);
+            c.push();
+        });
+        control(&app, "Effects")
+            .unwrap()
+            .invoke_accessible_default_action();
+        let names = |app: &App| -> Vec<String> {
+            app.get_fx_slots()
+                .iter()
+                .map(|slot| slot.name.to_string())
+                .collect()
+        };
+        assert_eq!(names(&app), ["EQ", "Compressor", "Limiter"]);
+
+        app.invoke_fx_reorder(0, 2);
+        assert_eq!(names(&app), ["Compressor", "Limiter", "EQ"]);
+        assert_eq!(app.get_fx_selected(), 2);
+
+        app.invoke_fx_reorder(2, 0);
+        assert_eq!(names(&app), ["EQ", "Compressor", "Limiter"]);
+        assert_eq!(app.get_fx_selected(), 0);
+
+        control(&app, "Remove")
+            .unwrap()
+            .invoke_accessible_default_action();
+        assert_eq!(names(&app), ["Compressor", "Limiter"]);
+        with(|c| c.effects.clear());
+    }
+
+    #[test]
     fn closing_the_window_keeps_the_app_in_the_tray() {
         let (app, rx) = setup();
         let _ = rx.try_iter().count();
@@ -2711,12 +2902,19 @@ mod tests {
         );
         // Opening it again builds a new window with the current state.
         show_window();
-        let name = with(|c| c.app.as_ref().map(|app| app.get_device_name())).flatten();
-        assert_eq!(name.as_deref(), Some("MiniFuse 1"));
+        let reopened = with(|c| c.app.as_ref().map(ComponentHandle::clone_strong))
+            .flatten()
+            .expect("reopened window");
+        assert_eq!(reopened.get_device_name().as_str(), "MiniFuse 1");
         assert!(
             rx.try_iter()
                 .any(|c| matches!(c, Command::Pace(Pace::Visible)))
         );
+        // Opening again while minimized restores it.
+        reopened.window().set_minimized(true);
+        assert!(reopened.window().is_minimized());
+        show_window();
+        assert!(!reopened.window().is_minimized());
         // "Hide VibeFuse" in the tray menu does the same as closing.
         hide_window();
         assert_eq!(with(|c| c.app.is_none()), Some(true));

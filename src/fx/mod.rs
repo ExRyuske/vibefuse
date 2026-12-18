@@ -425,6 +425,21 @@ impl Effects {
         drop(insert);
     }
 
+    /// Moves the plug-in at `from` to `to`, shifting the slots in between.
+    /// Returns `true` when the order changed.
+    pub fn move_slot(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.slots.len() || to >= self.slots.len() || from == to {
+            return false;
+        }
+        let slot = self.slots.remove(from);
+        self.slots.insert(to, slot);
+        let order: Vec<u64> = self.slots.iter().map(|s| s.id).collect();
+        rack::lock()
+            .inserts
+            .sort_by_key(|insert| order.iter().position(|&id| id == insert.id));
+        true
+    }
+
     /// Moves a plug-in one place up (`-1`) or down (`1`).
     pub fn shift(&mut self, index: usize, by: isize) {
         let Some(to) = index
@@ -433,14 +448,7 @@ impl Effects {
         else {
             return;
         };
-        if index >= self.slots.len() {
-            return;
-        }
-        self.slots.swap(index, to);
-        let order: Vec<u64> = self.slots.iter().map(|s| s.id).collect();
-        rack::lock()
-            .inserts
-            .sort_by_key(|insert| order.iter().position(|&id| id == insert.id));
+        self.move_slot(index, to);
     }
 
     pub fn set_bypassed(&mut self, index: usize, bypassed: bool) {
@@ -884,5 +892,37 @@ mod tests {
         assert!(effects.slots()[0].error.is_some());
         assert!(!effects.active());
         assert_eq!(effects.entries(), [entry], "saved as it was");
+    }
+
+    #[test]
+    fn move_slot_shifts_intervening_effects() {
+        let _turn = rack::tests::TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let mut effects = Effects::new();
+        let entry = |name: &str| Entry {
+            format: Format::Vst3,
+            path: PathBuf::from(format!("/nowhere/{name}.vst3")),
+            uid: "00".repeat(16),
+            name: name.into(),
+            bypassed: false,
+            params: Vec::new(),
+            state: String::new(),
+        };
+        effects.load(&[entry("A"), entry("B"), entry("C"), entry("D")]);
+        fn names(e: &Effects) -> Vec<&str> {
+            e.slots().iter().map(|s| s.entry.name.as_str()).collect()
+        }
+
+        assert!(effects.move_slot(0, 2));
+        assert_eq!(names(&effects), ["B", "C", "A", "D"]);
+
+        assert!(effects.move_slot(3, 1));
+        assert_eq!(names(&effects), ["B", "D", "C", "A"]);
+
+        assert!(!effects.move_slot(1, 1));
+        assert!(!effects.move_slot(0, 9));
+        assert_eq!(names(&effects), ["B", "D", "C", "A"]);
+
+        effects.shift(1, -1);
+        assert_eq!(names(&effects), ["D", "B", "C", "A"]);
     }
 }

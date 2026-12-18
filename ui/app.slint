@@ -4,7 +4,7 @@
 // tray icon outlives the window. Texts are English; translations come from
 // translations/<language>/LC_MESSAGES/vibefuse.po.
 
-import { ListView, Palette } from "std-widgets.slint";
+import { ListView, Palette, ScrollView } from "std-widgets.slint";
 
 // Number parsing lives in Rust: it accepts "-6,5", "−6" and a "dB" suffix.
 export global Numbers {
@@ -1399,15 +1399,20 @@ component ParamSlider inherits Rectangle {
 component IconButton inherits Rectangle {
     in property <string> label;
     in property <string> icon;
+    in property <length> icon-size: 10px;
+    in property <float> viewbox: 10;
+    in property <bool> danger;
     in property <bool> enabled: true;
     callback clicked;
+
+    property <bool> hot: touch.has-hover && root.enabled;
 
     width: 28px;
     height: 28px;
     border-radius: 7px;
     border-width: 1px;
-    border-color: Theme.border;
-    background: touch.has-hover && root.enabled ? Theme.hover : Theme.control;
+    border-color: root.danger && root.hot ? Theme.red : Theme.border;
+    background: root.hot ? Theme.hover : Theme.control;
     opacity: root.enabled ? 1 : 0.5;
     accessible-role: button;
     accessible-label: root.label;
@@ -1418,13 +1423,17 @@ component IconButton inherits Rectangle {
     }
 
     Path {
-        width: 10px;
-        height: 10px;
-        viewbox-width: 10;
-        viewbox-height: 10;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: root.icon-size;
+        height: root.icon-size;
+        viewbox-width: root.viewbox;
+        viewbox-height: root.viewbox;
         commands: root.icon;
-        stroke: Theme.text;
+        stroke: root.danger && root.hot ? Theme.red : Theme.text;
         stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
     }
 
     touch := TouchArea {
@@ -1512,17 +1521,56 @@ component FxValue inherits Rectangle {
     }
 }
 
-// A plug-in of the chain: on/off, its name, its window.
+// Six-dot handle hinting that an effect row can be dragged to reorder.
+component DragGrip inherits Rectangle {
+    in property <color> tint: Theme.muted;
+
+    width: 6px;
+    height: 12px;
+    accessible-role: none;
+
+    for row in 3: VerticalLayout {
+        y: row * 5px;
+        height: 2px;
+        Rectangle {
+            x: 0px;
+            width: 2px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.tint;
+        }
+    }
+
+    for row in 3: VerticalLayout {
+        y: row * 5px;
+        height: 2px;
+        Rectangle {
+            x: 4px;
+            width: 2px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.tint;
+        }
+    }
+}
+
+// A plug-in of the chain: handle, on/off, its name, its window.
 component FxRow inherits Rectangle {
     in property <FxSlot> slot;
     in property <bool> selected;
+    in property <bool> draggable;
+    in property <bool> dragging-this;
+    in property <bool> any-dragging;
     callback clicked;
     callback bypass-clicked;
     callback edit-clicked;
+    callback drag-moved(length);
+    callback drag-ended(bool);
 
     height: 46px;
     border-radius: 8px;
-    background: root.selected ? Theme.control : (touch.has-hover ? Theme.hover : transparent);
+    opacity: root.dragging-this ? 0 : 1;
+    background: root.selected ? Theme.control : (!root.any-dragging && touch.has-hover ? Theme.hover : transparent);
     border-width: root.selected ? 1px : 0px;
     border-color: Theme.border;
     accessible-role: list-item;
@@ -1533,16 +1581,52 @@ component FxRow inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
+        property <bool> tracking;
+        property <bool> did-drag;
+
+        mouse-cursor: self.did-drag ? grabbing : (root.draggable ? grab : pointer);
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                self.tracking = true;
+                self.did-drag = false;
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left && self.tracking {
+                self.tracking = false;
+                if self.did-drag {
+                    self.did-drag = false;
+                    root.drag-ended(true);
+                } else if self.mouse-x >= 0px && self.mouse-x <= self.width && self.mouse-y >= 0px && self.mouse-y <= self.height {
+                    root.clicked();
+                }
+            } else if event.kind == PointerEventKind.cancel && self.tracking {
+                self.tracking = false;
+                if self.did-drag {
+                    self.did-drag = false;
+                    root.drag-ended(false);
+                }
+            }
+        }
+        moved => {
+            if self.tracking && root.draggable {
+                if !self.did-drag && abs(self.mouse-y - self.pressed-y) >= 4px {
+                    self.did-drag = true;
+                }
+                if self.did-drag {
+                    root.drag-moved(self.mouse-y - self.pressed-y);
+                }
+            }
         }
     }
 
     HorizontalLayout {
-        padding-left: 8px;
+        padding-left: 6px;
         padding-right: 6px;
-        spacing: 8px;
+        spacing: 7px;
+
+        VerticalLayout {
+            alignment: center;
+            opacity: root.draggable ? (touch.has-hover ? 0.9 : 0.45) : 0.2;
+            DragGrip { }
+        }
 
         VerticalLayout {
             alignment: center;
@@ -1583,6 +1667,203 @@ component FxRow inherits Rectangle {
                 flat: true;
                 clicked => {
                     root.edit-clicked();
+                }
+            }
+        }
+    }
+}
+
+// Reorderable chain of loaded plug-ins with live gap animation and a floating drag preview.
+component FxChainList inherits Rectangle {
+    in property <[FxSlot]> slots;
+    in property <int> selected: -1;
+    in property <bool> adding;
+    callback select(int);
+    callback bypass(int);
+    callback edit(int);
+    callback reorder(int, int);
+
+    property <length> row-height: 46px;
+    property <int> drag-from: -1;
+    property <bool> dragging: false;
+    property <length> drag-offset-y: 0px;
+    property <int> drop-index: -1;
+    property <bool> can-drag: root.slots.length > 1;
+
+    scroll := ScrollView {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        content-width: self.visible-width;
+        content-height: root.slots.length * root.row-height;
+        accessible-role: list;
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: scroll.visible-width - (scroll.content-height > scroll.visible-height ? 14px : 0px);
+            height: root.slots.length * root.row-height;
+
+            if root.dragging && root.drop-index >= 0 && root.drop-index < root.slots.length: Rectangle {
+                x: 2px;
+                y: root.drop-index * root.row-height + 2px;
+                width: parent.width - 4px;
+                height: root.row-height - 4px;
+                border-radius: 8px;
+                border-width: 1.5px;
+                border-color: Theme.accent;
+                background: Theme.accent.with-alpha(0.12);
+                accessible-role: none;
+            }
+
+            // Keep the dragged source row at its original `y` (invisible) so its
+            // TouchArea coordinates stay fixed while neighboring rows shift.
+            for slot[index] in root.slots: FxRow {
+                property <int> visual-index: !root.dragging || index == root.drag-from ? index : (root.drag-from < root.drop-index && index > root.drag-from && index <= root.drop-index) ? index - 1 : (root.drop-index < root.drag-from && index >= root.drop-index && index < root.drag-from) ? index + 1 : index;
+
+                x: 0;
+                y: self.visual-index * root.row-height;
+                width: parent.width;
+                slot: slot;
+                selected: index == root.selected && !root.adding;
+                draggable: root.can-drag;
+                dragging-this: root.dragging && index == root.drag-from;
+                any-dragging: root.dragging;
+                clicked => {
+                    root.select(index);
+                }
+                bypass-clicked => {
+                    root.bypass(index);
+                }
+                edit-clicked => {
+                    root.edit(index);
+                }
+                drag-moved(dy) => {
+                    root.drag-from = index;
+                    root.dragging = true;
+                    root.drag-offset-y = dy;
+                    root.drop-index = clamp(floor(index + 0.5 + dy / root.row-height), 0, root.slots.length - 1);
+                    if scroll.content-height > scroll.visible-height {
+                        if scroll.content-y + index * root.row-height + dy < 12px && scroll.content-y < 0px {
+                            scroll.content-y = min(0px, scroll.content-y + 8px);
+                        } else if scroll.content-y + (index + 1) * root.row-height + dy > scroll.visible-height - 12px && scroll.content-y > scroll.visible-height - scroll.content-height {
+                            scroll.content-y = max(scroll.visible-height - scroll.content-height, scroll.content-y - 8px);
+                        }
+                    }
+                }
+                drag-ended(commit) => {
+                    if commit && root.drag-from >= 0 && root.drop-index >= 0 {
+                        if root.drag-from != root.drop-index {
+                            root.reorder(root.drag-from, root.drop-index);
+                        } else {
+                            root.select(root.drag-from);
+                        }
+                    }
+                    root.drag-from = -1;
+                    root.dragging = false;
+                    root.drag-offset-y = 0px;
+                    root.drop-index = -1;
+                }
+            }
+
+            // Purely visual floating row preview rendered on top of the chain.
+            if root.dragging && root.drag-from >= 0 && root.drag-from < root.slots.length: Rectangle {
+                property <FxSlot> active: root.slots[root.drag-from];
+                property <bool> on: !self.active.bypassed && !self.active.error;
+
+                x: 0;
+                y: clamp(root.drag-from * root.row-height + root.drag-offset-y, 0px, max(0px, (root.slots.length - 1) * root.row-height));
+                width: parent.width;
+                height: root.row-height;
+                border-radius: 8px;
+                background: Theme.control;
+                border-width: 1.5px;
+                border-color: Theme.accent;
+                opacity: 0.96;
+                drop-shadow-blur: 10px;
+                drop-shadow-offset-y: 3px;
+                drop-shadow-color: #00000040;
+                accessible-role: none;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 7px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        DragGrip {
+                            tint: Theme.accent;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 36px;
+                            height: 20px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: on ? Theme.accent : Theme.border;
+                            background: on ? Theme.accent : Theme.track;
+                            accessible-role: none;
+
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                border-radius: 8px;
+                                x: on ? parent.width - self.width - 2px : 2px;
+                                y: 2px;
+                                border-width: 1px;
+                                border-color: Theme.thumb-border;
+                                background: Theme.thumb;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 1px;
+
+                        Text {
+                            text: active.name;
+                            color: Theme.text;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: active.detail;
+                            color: active.error ? Theme.red : Theme.muted;
+                            font-size: 11px;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+
+                    if active.editor: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 28px;
+                            min-width: caption.preferred-width + 16px;
+                            accessible-role: none;
+                            caption := Text {
+                                text: @tr("Open");
+                                color: Theme.text;
+                                font-size: 12px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1737,6 +2018,7 @@ export component App inherits Window {
     callback fx-edit(int);
     // index, -1 up or 1 down
     callback fx-move(int, int);
+    callback fx-reorder(int, int);
     callback fx-remove(int);
     // parameter index, value 0..1
     callback fx-param(int, float);
@@ -2143,20 +2425,22 @@ export component App inherits Window {
                         width: 250px;
                         spacing: 6px;
 
-                        ListView {
+                        if root.fx-slots.length > 0: FxChainList {
                             vertical-stretch: 1;
-                            for slot[index] in root.fx-slots: FxRow {
-                                slot: slot;
-                                selected: index == root.fx-selected && !root.fx-adding;
-                                clicked => {
-                                    root.fx-select(index);
-                                }
-                                bypass-clicked => {
-                                    root.fx-bypass(index);
-                                }
-                                edit-clicked => {
-                                    root.fx-edit(index);
-                                }
+                            slots: root.fx-slots;
+                            selected: root.fx-selected;
+                            adding: root.fx-adding;
+                            select(index) => {
+                                root.fx-select(index);
+                            }
+                            bypass(index) => {
+                                root.fx-bypass(index);
+                            }
+                            edit(index) => {
+                                root.fx-edit(index);
+                            }
+                            reorder(from, to) => {
+                                root.fx-reorder(from, to);
                             }
                         }
 
@@ -2203,7 +2487,10 @@ export component App inherits Window {
 
                             IconButton {
                                 label: @tr("Remove");
-                                icon: "M 2 2 L 8 8 M 8 2 L 2 8";
+                                icon: "M 2.5 4.5 L 13.5 4.5 M 6 4.5 L 6 2.5 L 10 2.5 L 10 4.5 M 4 4.5 L 4.7 13.5 L 11.3 13.5 L 12 4.5 M 6.7 7.2 L 6.9 11 M 9.3 7.2 L 9.1 11";
+                                icon-size: 14px;
+                                viewbox: 16;
+                                danger: true;
                                 enabled: root.fx-selected >= 0 && !root.fx-adding;
                                 clicked => {
                                     root.fx-remove(root.fx-selected);

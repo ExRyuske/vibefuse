@@ -1,6 +1,11 @@
 //! How VibeFuse lives on the desktop: one copy per user, the login item, the
 //! tray and, on macOS, the Dock icon.
 
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 pub mod instance {
     //! One VibeFuse per user. The first start holds a lock file and listens; a
     //! later start (the user opening the app while it sits in the tray) asks it
@@ -161,6 +166,14 @@ pub mod instance {
         }
 
         pub fn send(request: &[u8]) -> std::io::Result<()> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+
+            // Grant foreground activation rights to the running instance before
+            // asking it to open its window.
+            // SAFETY: plain Win32 call with no pointers.
+            unsafe {
+                AllowSetForegroundWindow(ASFW_ANY);
+            }
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(name())?
@@ -286,9 +299,7 @@ pub mod autostart {
         const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
         const VALUE: &str = "VibeFuse";
 
-        fn wide(text: &str) -> Vec<u16> {
-            text.encode_utf16().chain(std::iter::once(0)).collect()
-        }
+        use super::super::wide;
 
         fn checked(code: u32) -> Result<(), String> {
             match code {
@@ -430,5 +441,600 @@ pub mod dock {
             }
             std::mem::forget(handler);
         }
+    }
+}
+
+#[cfg(windows)]
+pub mod window {
+    //! Bringing a VibeFuse window reliably above other windows on Windows.
+
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsIconic, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetWindowPos, ShowWindow,
+    };
+
+    /// Raises `hwnd` above other windows and activates it, restoring it first
+    /// only when minimized.
+    pub fn bring_to_front(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: `hwnd` is a live top-level window on the UI thread; all
+        // parameters passed to the Win32 calls below are valid for this call.
+        unsafe {
+            // Avoid SW_RESTORE on a non-minimized window so a maximized window
+            // keeps its maximized state.
+            let show = if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindow(hwnd, show);
+
+            if SetForegroundWindow(hwnd) == 0 {
+                let foreground = GetForegroundWindow();
+                let fg_thread = if foreground.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(foreground, ptr::null_mut())
+                };
+                let our_thread = GetCurrentThreadId();
+                let attached = fg_thread != 0
+                    && fg_thread != our_thread
+                    && AttachThreadInput(fg_thread, our_thread, 1) != 0;
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                if attached {
+                    AttachThreadInput(fg_thread, our_thread, 0);
+                }
+            }
+
+            if GetForegroundWindow() != hwnd {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                SetForegroundWindow(hwnd);
+                BringWindowToTop(hwnd);
+            } else {
+                BringWindowToTop(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub mod tray {
+    //! Native Windows tray icon on a real top-level hidden window.
+    //!
+    //! Slint's built-in Windows tray uses a message-only window (`HWND_MESSAGE`),
+    //! which never receives `TaskbarCreated` broadcasts, and does not retry when
+    //! `Shell_NotifyIconW(NIM_ADD)` fails at boot before Explorer is ready.
+
+    use std::cell::Cell;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, FindWindowW,
+        GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, IMAGE_ICON, IsHungAppWindow,
+        KillTimer, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LoadImageW, MF_SEPARATOR, MF_STRING,
+        MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    };
+
+    use super::wide;
+    use crate::tr;
+
+    pub(crate) const TRAY_PNG: &[u8] = include_bytes!("../assets/tray-color.png");
+    const TRAY_UID: u32 = 1;
+    const RETRY_TIMER_ID: usize = 1;
+    const RETRY_INTERVAL_MS: u32 = 1_500;
+    const WATCHDOG_TIMER_ID: usize = 2;
+    const WATCHDOG_INTERVAL_MS: u32 = 15_000;
+    const MENU_SHOW: usize = 1;
+    const MENU_HIDE: usize = 2;
+    const MENU_QUIT: usize = 3;
+    const CLASS_NAME: &str = "VibeFuseTrayWindow";
+
+    fn taskbar_created_message() -> u32 {
+        static MSG: AtomicU32 = AtomicU32::new(0);
+        let cached = MSG.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let name = wide("TaskbarCreated");
+        // SAFETY: NUL-terminated static message name.
+        let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+        if id != 0 {
+            MSG.store(id, Ordering::Relaxed);
+        }
+        id
+    }
+
+    fn tray_callback_message() -> u32 {
+        static MSG: AtomicU32 = AtomicU32::new(0);
+        let cached = MSG.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let name = wide("VibeFuseTrayIcon");
+        // SAFETY: NUL-terminated static message name.
+        let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+        let resolved = if id != 0 { id } else { WM_APP + 1 };
+        MSG.store(resolved, Ordering::Relaxed);
+        resolved
+    }
+
+    fn ensure_class_registered(hinstance: HMODULE) -> Result<(), String> {
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        if REGISTERED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let class = wide(CLASS_NAME);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class.as_ptr(),
+            ..WNDCLASSW::default()
+        };
+        // SAFETY: `class` lives for the call and `wnd_proc` is a valid proc.
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0 {
+            // SAFETY: thread-local last error right after RegisterClassW.
+            let error = unsafe { GetLastError() };
+            if error != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(format!(
+                    "failed to register tray window class: {}",
+                    std::io::Error::from_raw_os_error(error as i32)
+                ));
+            }
+        }
+        REGISTERED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn tip_buffer(text: &str) -> [u16; 128] {
+        let mut buf = [0u16; 128];
+        for (dst, code) in buf[..127].iter_mut().zip(text.encode_utf16()) {
+            *dst = code;
+        }
+        buf
+    }
+
+    fn create_tray_icon(hinstance: HMODULE) -> HICON {
+        // SAFETY: `TRAY_PNG` is static embedded PNG bytes; Vista+ user32 decodes
+        // raw PNG icon payloads directly in CreateIconFromResourceEx.
+        let from_png = unsafe {
+            CreateIconFromResourceEx(
+                TRAY_PNG.as_ptr(),
+                TRAY_PNG.len() as u32,
+                1,
+                0x0003_0000,
+                0,
+                0,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if !from_png.is_null() {
+            return from_png;
+        }
+        // Fallback to resource ID 1 embedded by build.rs via MAKEINTRESOURCEW(1).
+        // SAFETY: `hinstance` is the current module and resource 1 is the app icon.
+        unsafe {
+            LoadImageW(
+                hinstance,
+                ptr::without_provenance(1),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE,
+            )
+        }
+    }
+
+    fn shell_tray_hwnd() -> HWND {
+        let class = wide("Shell_TrayWnd");
+        // SAFETY: NUL-terminated window class name.
+        unsafe { FindWindowW(class.as_ptr(), ptr::null()) }
+    }
+
+    struct Inner {
+        hwnd: HWND,
+        hicon: HICON,
+        window_open: Cell<bool>,
+        added: Cell<bool>,
+        last_taskbar: Cell<HWND>,
+        retry_timer_active: Cell<bool>,
+        menu_open: Cell<bool>,
+        on_open: fn(),
+        on_hide: fn(),
+        on_quit: fn(),
+    }
+
+    impl Inner {
+        fn notify(&self, message: u32) -> bool {
+            let data = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: tray_callback_message(),
+                hIcon: self.hicon,
+                szTip: tip_buffer("VibeFuse"),
+                ..NOTIFYICONDATAW::default()
+            };
+            // SAFETY: `data` is fully initialized with valid `hwnd` and `hicon`.
+            unsafe { Shell_NotifyIconW(message, &data) != 0 }
+        }
+
+        fn notify_tip(&self) -> bool {
+            let data = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_TIP,
+                szTip: tip_buffer("VibeFuse"),
+                ..NOTIFYICONDATAW::default()
+            };
+            // SAFETY: `data` has a valid `hwnd`, `uID`, and NUL-terminated tip.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+        }
+
+        fn mark_present(&self) {
+            self.added.set(true);
+            self.last_taskbar.set(shell_tray_hwnd());
+            if self.retry_timer_active.replace(false) {
+                // SAFETY: `hwnd` is owned by `Inner` and stays alive until Drop.
+                unsafe {
+                    KillTimer(self.hwnd, RETRY_TIMER_ID);
+                }
+            }
+        }
+
+        fn mark_missing(&self) {
+            self.added.set(false);
+            if !self.retry_timer_active.replace(true) {
+                // SAFETY: `hwnd` is owned by `Inner` and pumps via the UI loop.
+                unsafe {
+                    SetTimer(self.hwnd, RETRY_TIMER_ID, RETRY_INTERVAL_MS, None);
+                }
+            }
+        }
+
+        fn try_add(&self) {
+            if shell_tray_hwnd().is_null() {
+                self.last_taskbar.set(ptr::null_mut());
+                self.mark_missing();
+                return;
+            }
+            if self.notify(NIM_ADD) || self.notify(NIM_MODIFY) {
+                self.mark_present();
+            } else {
+                self.mark_missing();
+            }
+        }
+
+        fn on_taskbar_created(&self) {
+            if self.notify(NIM_ADD) || self.notify(NIM_MODIFY) {
+                self.mark_present();
+            } else {
+                self.mark_missing();
+            }
+        }
+
+        fn watchdog_tick(&self) {
+            let taskbar = shell_tray_hwnd();
+            if taskbar.is_null() {
+                self.last_taskbar.set(ptr::null_mut());
+                self.mark_missing();
+                return;
+            }
+            if !self.added.get() || taskbar != self.last_taskbar.get() {
+                self.try_add();
+                return;
+            }
+            // Only probe Explorer when it is responsive so a hung shell never blocks UI.
+            // SAFETY: `taskbar` is a top-level HWND just retrieved from FindWindowW.
+            if unsafe { IsHungAppWindow(taskbar) } == 0 && !self.notify_tip() {
+                self.try_add();
+            }
+        }
+    }
+
+    /// Native Windows system tray icon that recovers across late Explorer boot
+    /// and taskbar restarts.
+    pub struct WindowsTray {
+        inner: Box<Inner>,
+    }
+
+    impl WindowsTray {
+        /// Creates the hidden top-level helper window, registers the tray icon
+        /// (retrying automatically if Explorer is not ready yet), and arms the
+        /// shell watchdog.
+        pub fn new(on_open: fn(), on_hide: fn(), on_quit: fn()) -> Result<Self, String> {
+            // SAFETY: `lpModuleName == NULL` returns the current executable module.
+            let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+            if hinstance.is_null() {
+                return Err("failed to obtain module handle for tray window".to_owned());
+            }
+            ensure_class_registered(hinstance)?;
+            let taskbar_msg = taskbar_created_message();
+            let _ = tray_callback_message();
+
+            let class = wide(CLASS_NAME);
+            // Must be a top-level window (NULL parent, not HWND_MESSAGE) so
+            // Explorer's TaskbarCreated broadcast reaches wnd_proc.
+            // SAFETY: `class` is registered above and NUL-terminated.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinstance,
+                    ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                // SAFETY: thread-local error right after CreateWindowExW.
+                let err = std::io::Error::from_raw_os_error(unsafe { GetLastError() } as i32);
+                return Err(format!("failed to create tray window: {err}"));
+            }
+
+            if taskbar_msg != 0 {
+                // SAFETY: allow TaskbarCreated even across UIPI elevation boundaries.
+                unsafe {
+                    ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, ptr::null_mut());
+                }
+            }
+
+            let hicon = create_tray_icon(hinstance);
+            if hicon.is_null() {
+                // SAFETY: `hwnd` was created above and has no Inner attached yet.
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                return Err("failed to create tray icon".to_owned());
+            }
+
+            let inner = Box::new(Inner {
+                hwnd,
+                hicon,
+                window_open: Cell::new(false),
+                added: Cell::new(false),
+                last_taskbar: Cell::new(ptr::null_mut()),
+                retry_timer_active: Cell::new(false),
+                menu_open: Cell::new(false),
+                on_open,
+                on_hide,
+                on_quit,
+            });
+
+            // SAFETY: `inner` stays heap-pinned until Drop clears GWLP_USERDATA
+            // and destroys `hwnd`.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *inner) as isize);
+                SetTimer(hwnd, WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None);
+            }
+
+            inner.try_add();
+            Ok(Self { inner })
+        }
+
+        pub fn set_window_open(&self, open: bool) {
+            self.inner.window_open.set(open);
+        }
+
+        /// Verifies the tray icon is currently registered and re-adds it if lost.
+        pub fn ensure_present(&self) {
+            let taskbar = shell_tray_hwnd();
+            if taskbar.is_null() {
+                self.inner.last_taskbar.set(ptr::null_mut());
+                self.inner.mark_missing();
+                return;
+            }
+            let needs_readd = !self.inner.added.get()
+                || taskbar != self.inner.last_taskbar.get()
+                // SAFETY: `taskbar` is a top-level HWND returned by FindWindowW.
+                || (unsafe { IsHungAppWindow(taskbar) } == 0 && !self.inner.notify_tip());
+            if needs_readd {
+                self.inner.try_add();
+            }
+        }
+    }
+
+    impl Drop for WindowsTray {
+        fn drop(&mut self) {
+            // SAFETY: constructed and dropped on the UI thread; zeroing USERDATA
+            // and destroying `hwnd` ensures `wnd_proc` never dereferences `Inner`
+            // once `self.inner` is freed.
+            unsafe {
+                SetWindowLongPtrW(self.inner.hwnd, GWLP_USERDATA, 0);
+                if self.inner.retry_timer_active.get() {
+                    KillTimer(self.inner.hwnd, RETRY_TIMER_ID);
+                }
+                KillTimer(self.inner.hwnd, WATCHDOG_TIMER_ID);
+                self.inner.notify(NIM_DELETE);
+                DestroyWindow(self.inner.hwnd);
+                if !self.inner.hicon.is_null() {
+                    DestroyIcon(self.inner.hicon);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: GWLP_USERDATA holds either 0 or a valid pinned `*const Inner`
+        // for the lifetime of `hwnd`.
+        let inner = || unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Inner).as_ref() };
+
+        if msg == tray_callback_message() && wparam == TRAY_UID as usize {
+            let event = (lparam as u32) & 0xFFFF;
+            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                if let Some(inner) = inner() {
+                    show_popup_menu(hwnd, inner);
+                }
+            } else if event == WM_LBUTTONUP
+                && let Some(inner) = inner()
+                && !inner.menu_open.get()
+            {
+                // SAFETY: claim foreground rights from the click context before
+                // opening or raising the app window.
+                unsafe {
+                    SetForegroundWindow(hwnd);
+                }
+                (inner.on_open)();
+            }
+            return 0;
+        }
+
+        if msg == WM_TIMER {
+            if wparam == RETRY_TIMER_ID {
+                if let Some(inner) = inner() {
+                    inner.try_add();
+                }
+                return 0;
+            }
+            if wparam == WATCHDOG_TIMER_ID {
+                if let Some(inner) = inner() {
+                    inner.watchdog_tick();
+                }
+                return 0;
+            }
+        }
+
+        let taskbar_msg = taskbar_created_message();
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            if let Some(inner) = inner() {
+                inner.on_taskbar_created();
+            }
+            return 0;
+        }
+
+        // SAFETY: forward all other messages to DefWindowProcW.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn show_popup_menu(hwnd: HWND, inner: &Inner) {
+        if inner.menu_open.replace(true) {
+            return;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: `pt` is stack-allocated and mutable.
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            inner.menu_open.set(false);
+            return;
+        }
+        // SAFETY: CreatePopupMenu returns a new menu handle or null on failure.
+        let hmenu = unsafe { CreatePopupMenu() };
+        if hmenu.is_null() {
+            inner.menu_open.set(false);
+            return;
+        }
+
+        let (toggle_id, toggle_label) = if inner.window_open.get() {
+            (MENU_HIDE, tr!("Hide VibeFuse"))
+        } else {
+            (MENU_SHOW, tr!("Show VibeFuse"))
+        };
+        let toggle_wide = wide(&toggle_label);
+        let quit_wide = wide(&tr!("Quit"));
+
+        // SAFETY: all strings are NUL-terminated UTF-16 and `hmenu` is valid.
+        let cmd = unsafe {
+            AppendMenuW(hmenu, MF_STRING, toggle_id, toggle_wide.as_ptr());
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            AppendMenuW(hmenu, MF_STRING, MENU_QUIT, quit_wide.as_ptr());
+
+            // Q135788: foreground the owner before TrackPopupMenu so clicking outside
+            // dismisses the popup menu cleanly.
+            SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                ptr::null(),
+            );
+            DestroyMenu(hmenu);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            cmd as usize
+        };
+
+        inner.menu_open.set(false);
+
+        match cmd {
+            MENU_SHOW => {
+                // SAFETY: restore foreground right after menu dismissal before raising.
+                unsafe {
+                    SetForegroundWindow(hwnd);
+                }
+                (inner.on_open)();
+            }
+            MENU_HIDE => (inner.on_hide)(),
+            MENU_QUIT => (inner.on_quit)(),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_appends_single_nul() {
+        assert_eq!(wide("abc"), vec![b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+        assert_eq!(wide(""), vec![0]);
+    }
+
+    #[test]
+    fn tray_tip_buffer_handles_ascii_cyrillic_and_truncation() {
+        let short = tray::tip_buffer("VibeFuse");
+        assert_eq!(&short[..8], &[86, 105, 98, 101, 70, 117, 115, 101]);
+        assert_eq!(short[8], 0);
+
+        let cyrillic = tray::tip_buffer("ВайбФьюз");
+        assert_eq!(cyrillic[8], 0);
+        assert_ne!(cyrillic[0], 0);
+
+        let long = "x".repeat(200);
+        let truncated = tray::tip_buffer(&long);
+        assert_eq!(truncated[126], b'x' as u16);
+        assert_eq!(truncated[127], 0);
+    }
+
+    #[test]
+    fn embedded_tray_png_has_valid_header() {
+        assert!(tray::TRAY_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }
