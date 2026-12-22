@@ -450,11 +450,14 @@ msgstr "Доступен VibeFuse {}. Подробности в настройк
 msgid "No access to the USB device. Install the udev rule and reconnect your MiniFuse 1."
 msgstr "Нет доступа к USB-устройству. Установите правило udev и переподключите MiniFuse 1."
 
-msgid "Choose where the effects play: the MiniFuse to hear yourself, or another audio output."
-msgstr "Выберите, куда выводить эффекты: MiniFuse, чтобы слышать себя, или другой аудиовыход."
+msgid "Install the VibeFuse USB kernel module (driver/linux) so MiniFuse 1 can be controlled without interrupting audio."
+msgstr "Установите модуль ядра VibeFuse USB (driver/linux), чтобы управлять MiniFuse 1 без обрыва звука."
 
-msgid "Input 1 plays on the chosen output with these effects."
-msgstr "Вход 1 с этими эффектами звучит на выбранном выходе."
+msgid "Choose where the effects play: the MiniFuse to hear yourself, or a VibeFuse virtual output to have them in the mixer."
+msgstr "Выберите, куда выводить эффекты: MiniFuse, чтобы слышать себя, или виртуальный выход VibeFuse, чтобы они были в микшере."
+
+msgid "Input 1 plays on the chosen output with these effects. A VibeFuse output brings it into the mixer as a strip of its own."
+msgstr "Вход 1 с этими эффектами звучит на выбранном выходе. Выход VibeFuse приводит его в микшер отдельной полосой."
 
 msgid "PipeWire / PulseAudio is not available"
 msgstr "PipeWire / PulseAudio недоступен"

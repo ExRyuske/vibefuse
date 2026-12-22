@@ -144,7 +144,7 @@ fn dump() -> Result<(), String> {
         let kind = if cfg!(windows) {
             "Arturia's driver"
         } else {
-            "virtual outputs (VibeFuse Mixer plug-in)"
+            "PipeWire software mixer"
         };
         println!("mixer:    {kind}");
         let _ = device.mixer_set(&sls::meters_switch(true));

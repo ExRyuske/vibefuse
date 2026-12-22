@@ -233,21 +233,27 @@ struct PactlSink {
 
 pub(crate) fn parse_pactl_minifuse_rate(json: &str) -> Option<u32> {
     let sinks: Vec<PactlSink> = serde_json::from_str(json).ok()?;
-    let sink = sinks.into_iter().find(|s| {
-        let vendor = s
-            .properties
-            .get("device.vendor.id")
-            .map(|v| v.trim_start_matches("0x"));
-        let product = s
-            .properties
-            .get("device.product.id")
-            .map(|v| v.trim_start_matches("0x"));
-        let id_match = vendor.is_some_and(|v| v.eq_ignore_ascii_case("1c75"))
-            && product.is_some_and(|p| p.eq_ignore_ascii_case("af80"));
-        let name_match = s.name.to_ascii_lowercase().contains("minifuse")
-            || s.description.to_ascii_lowercase().contains("minifuse");
-        id_match || name_match
-    })?;
+    let sink = sinks
+        .into_iter()
+        .filter(|s| {
+            let vendor = s
+                .properties
+                .get("device.vendor.id")
+                .map(|v| v.trim_start_matches("0x"));
+            let product = s
+                .properties
+                .get("device.product.id")
+                .map(|v| v.trim_start_matches("0x"));
+            let id_match = vendor.is_some_and(|v| v.eq_ignore_ascii_case("1c75"))
+                && product.is_some_and(|p| p.eq_ignore_ascii_case("af80"));
+            let name_match = s.name.to_ascii_lowercase().contains("minifuse")
+                || s.description.to_ascii_lowercase().contains("minifuse");
+            id_match || name_match
+        })
+        .max_by_key(|s| {
+            let low = s.name.to_ascii_lowercase();
+            (low.contains("line1"), !low.contains("line2"))
+        })?;
     if let Some(rate) = sink
         .properties
         .get("audio.rate")

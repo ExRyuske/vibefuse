@@ -301,11 +301,14 @@ fn list_sinks() -> Result<Vec<Output>, String> {
     if let Ok(json) = run_pactl(&["-f", "json", "list", "sinks"])
         && let Ok(mut outputs) = parse_pactl_sinks_json(&json)
     {
+        outputs
+            .retain(|o| !crate::device::linux_mixer::INTERNAL_BUS_SINKS.contains(&o.id.as_str()));
         outputs.sort_by_key(|o| o.name.to_lowercase());
         return Ok(outputs);
     }
     let text = run_pactl(&["list", "sinks"])?;
     let mut outputs = parse_pactl_sinks_text(&text);
+    outputs.retain(|o| !crate::device::linux_mixer::INTERNAL_BUS_SINKS.contains(&o.id.as_str()));
     outputs.sort_by_key(|o| o.name.to_lowercase());
     Ok(outputs)
 }
@@ -344,59 +347,69 @@ pub(crate) fn parse_pactl_sources_json(
 }
 
 fn find_minifuse_in_devices(devices: &[PactlDevice]) -> Option<SourceInfo> {
-    devices.iter().find_map(|d| {
-        if d.name.is_empty()
-            || d.name.ends_with(".monitor")
-            || d.properties
-                .get("device.class")
-                .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
-        {
-            return None;
-        }
-        let vendor = d
-            .properties
-            .get("device.vendor.id")
-            .map(|v| v.trim_start_matches("0x"));
-        let product = d
-            .properties
-            .get("device.product.id")
-            .map(|v| v.trim_start_matches("0x"));
-        let id_match = vendor.is_some_and(|v| v.eq_ignore_ascii_case("1c75"))
-            && product.is_some_and(|p| p.eq_ignore_ascii_case("af80"));
-        let prop_match = |key: &str| {
-            d.properties
-                .get(key)
-                .is_some_and(|v| v.to_ascii_lowercase().contains("minifuse"))
-        };
-        let name_match = d.name.to_ascii_lowercase().contains("minifuse")
-            || d.description.to_ascii_lowercase().contains("minifuse")
-            || prop_match("device.product.name")
-            || prop_match("alsa.card_name");
-        if !id_match && !name_match {
-            return None;
-        }
-        let (spec_rate, spec_channels) = parse_sample_spec(&d.sample_specification);
-        let rate = d
-            .properties
-            .get("audio.rate")
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&r| r > 0)
-            .or(spec_rate)
-            .unwrap_or(DEFAULT_RATE);
-        let channels = d
-            .properties
-            .get("audio.channels")
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&c| c > 0)
-            .or(spec_channels)
-            .unwrap_or(2)
-            .clamp(1, 2);
-        Some(SourceInfo {
-            name: d.name.clone(),
-            rate,
-            channels,
+    devices
+        .iter()
+        .filter(|d| {
+            if d.name.is_empty()
+                || d.name.ends_with(".monitor")
+                || d.properties
+                    .get("device.class")
+                    .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
+            {
+                return false;
+            }
+            let vendor = d
+                .properties
+                .get("device.vendor.id")
+                .map(|v| v.trim_start_matches("0x"));
+            let product = d
+                .properties
+                .get("device.product.id")
+                .map(|v| v.trim_start_matches("0x"));
+            let id_match = vendor.is_some_and(|v| v.eq_ignore_ascii_case("1c75"))
+                && product.is_some_and(|p| p.eq_ignore_ascii_case("af80"));
+            let prop_match = |key: &str| {
+                d.properties
+                    .get(key)
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("minifuse"))
+            };
+            let name_match = d.name.to_ascii_lowercase().contains("minifuse")
+                || d.description.to_ascii_lowercase().contains("minifuse")
+                || prop_match("device.product.name")
+                || prop_match("alsa.card_name");
+            id_match || name_match
         })
-    })
+        .max_by_key(|d| {
+            let low = d.name.to_ascii_lowercase();
+            let desc = d.description.to_ascii_lowercase();
+            (
+                low.contains("__mic__") || desc.contains("mic/line/inst"),
+                !low.contains("line2") && !desc.contains("loopback"),
+            )
+        })
+        .map(|d| {
+            let (spec_rate, spec_channels) = parse_sample_spec(&d.sample_specification);
+            let rate = d
+                .properties
+                .get("audio.rate")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&r| r > 0)
+                .or(spec_rate)
+                .unwrap_or(DEFAULT_RATE);
+            let channels = d
+                .properties
+                .get("audio.channels")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&c| c > 0)
+                .or(spec_channels)
+                .unwrap_or(2)
+                .clamp(1, 2);
+            SourceInfo {
+                name: d.name.clone(),
+                rate,
+                channels,
+            }
+        })
 }
 
 fn parse_sample_spec(spec: &str) -> (Option<u32>, Option<usize>) {
@@ -775,23 +788,35 @@ mod tests {
                 }
             },
             {
-                "name": "alsa_input.usb-Arturia_MiniFuse_1-00.analog-stereo",
-                "description": "MiniFuse 1 Analog Stereo",
-                "sample_specification": "s32le 2ch 96000Hz",
+                "name": "alsa_input.usb-ARTURIA_MiniFuse_1_8831400564280731-00.HiFi__Line2__source",
+                "description": "MiniFuse 1 Loopback L/R",
+                "sample_specification": "float32le 2ch 48000Hz",
                 "properties": {
                     "device.vendor.id": "0x1c75",
                     "device.product.id": "0xaf80",
-                    "audio.rate": "96000",
+                    "audio.rate": "48000",
                     "audio.channels": "2"
+                }
+            },
+            {
+                "name": "alsa_input.usb-ARTURIA_MiniFuse_1_8831400564280731-00.HiFi__Mic__source",
+                "description": "MiniFuse 1 Mic/Line/Inst 1 (L)",
+                "sample_specification": "float32le 1ch 48000Hz",
+                "properties": {
+                    "device.vendor.id": "0x1c75",
+                    "device.product.id": "0xaf80",
+                    "audio.rate": "48000",
+                    "audio.channels": "1"
                 }
             }
         ]"#;
         assert_eq!(
             parse_pactl_sources_json(json).unwrap(),
             Some(SourceInfo {
-                name: "alsa_input.usb-Arturia_MiniFuse_1-00.analog-stereo".into(),
-                rate: 96_000,
-                channels: 2,
+                name: "alsa_input.usb-ARTURIA_MiniFuse_1_8831400564280731-00.HiFi__Mic__source"
+                    .into(),
+                rate: 48_000,
+                channels: 1,
             })
         );
     }

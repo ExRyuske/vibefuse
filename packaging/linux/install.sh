@@ -20,5 +20,11 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 echo "Installed VibeFuse to $bin_dir/vibefuse"
-echo "To allow USB access without root, install the udev rule:"
-echo "  sudo install -m 644 '$here/99-vibefuse.rules' /etc/udev/rules.d/99-vibefuse.rules && sudo udevadm control --reload-rules && sudo udevadm trigger"
+echo "To enable MiniFuse 1 USB control without interrupting audio, run:"
+echo "  sudo install -m 644 '$here/99-vibefuse.rules' /etc/udev/rules.d/99-vibefuse.rules"
+if command -v dkms >/dev/null 2>&1; then
+	echo "  sudo cp -r '$here/driver/linux' /usr/src/vibefuse-usb-1.0.8 && sudo dkms install vibefuse-usb/1.0.8"
+else
+	echo "  sudo make -C '$here/driver/linux' install"
+fi
+echo "  sudo modprobe vibefuse_usb && sudo udevadm control --reload-rules && sudo udevadm trigger"

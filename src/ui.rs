@@ -128,7 +128,7 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
     } else {
         Pace::Visible
     };
-    let commands = worker::spawn(bus, restore, pace, move |event| {
+    let (commands, worker_handle) = worker::spawn_joinable(bus, restore, pace, move |event| {
         slint::invoke_from_event_loop(move || {
             with(|c| c.on_event(event));
         })
@@ -161,13 +161,120 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    let _signals = shutdown_signal::install();
+
     slint::run_event_loop_until_quit()?;
     with(|c| {
         c.flush();
         c.tray = None;
     });
     drop(tray);
+    CONTROLLER.with(|c| *c.borrow_mut() = None);
+    let _ = worker_handle.join();
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod shutdown_signal {
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
+    static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: c_int) -> c_int;
+        fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
+    }
+
+    extern "C" fn handle_signal(_sig: c_int) {
+        let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            // SAFETY: write(2) on a pipe fd is async-signal-safe.
+            unsafe {
+                let _ = write(fd, (&raw const byte).cast(), 1);
+            }
+        }
+    }
+
+    pub struct Guard {
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let fd = SIGNAL_WRITE_FD.swap(-1, Ordering::Relaxed);
+            if fd >= 0 {
+                // SAFETY: closing the write end wakes the watcher thread with EOF.
+                unsafe {
+                    let _ = close(fd);
+                }
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    pub fn install() -> Option<Guard> {
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: `fds` points to two writable c_int slots.
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        if SIGNAL_WRITE_FD
+            .compare_exchange(-1, write_fd, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            // SAFETY: valid fds returned by pipe(2).
+            unsafe {
+                let _ = close(read_fd);
+                let _ = close(write_fd);
+            }
+            return None;
+        }
+        let handle = thread::Builder::new()
+            .name("vibefuse-signal".into())
+            .spawn(move || {
+                let mut byte: u8 = 0;
+                // SAFETY: `read_fd` is owned by this thread until read returns <= 0.
+                let n = unsafe { read(read_fd, (&raw mut byte).cast(), 1) };
+                unsafe {
+                    let _ = close(read_fd);
+                }
+                if n > 0 {
+                    let _ = slint::invoke_from_event_loop(super::quit_app);
+                }
+            })
+            .ok();
+        let Some(handle) = handle else {
+            SIGNAL_WRITE_FD.store(-1, Ordering::Relaxed);
+            // SAFETY: valid fds returned by pipe(2).
+            unsafe {
+                let _ = close(read_fd);
+                let _ = close(write_fd);
+            }
+            return None;
+        };
+        // SAFETY: registering an async-signal-safe handler for SIGINT/SIGTERM.
+        unsafe {
+            let _ = signal(SIGINT, handle_signal);
+            let _ = signal(SIGTERM, handle_signal);
+        }
+        Some(Guard {
+            thread: Some(handle),
+        })
+    }
 }
 
 struct TrayHandle {
@@ -1851,10 +1958,12 @@ impl Controller {
         }
         if cfg!(target_os = "linux") {
             if self.settings.effects.output.is_some() {
-                tr!("Input 1 plays on the chosen output with these effects.")
+                tr!(
+                    "Input 1 plays on the chosen output with these effects. A VibeFuse output brings it into the mixer as a strip of its own."
+                )
             } else {
                 tr!(
-                    "Choose where the effects play: the MiniFuse to hear yourself, or another audio output."
+                    "Choose where the effects play: the MiniFuse to hear yourself, or a VibeFuse virtual output to have them in the mixer."
                 )
             }
         } else if self.settings.effects.output.is_some() {

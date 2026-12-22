@@ -10,6 +10,8 @@ pub mod worker;
 mod libusb;
 #[cfg(target_os = "linux")]
 pub mod linux_audio;
+#[cfg(target_os = "linux")]
+pub mod linux_mixer;
 #[cfg(windows)]
 mod thesycon;
 

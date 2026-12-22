@@ -78,6 +78,8 @@ linux() {
 	cp packaging/linux/99-vibefuse.rules "$staging/"
 	cp packaging/linux/install.sh "$staging/"
 	chmod +x "$staging/install.sh"
+	mkdir -p "$staging/driver"
+	cp -R driver/linux "$staging/driver/linux"
 	cp assets/icon-1024.png "$staging/cc.yeru.vibefuse.png"
 	cp LICENSE "$staging/"
 	notices "$staging"

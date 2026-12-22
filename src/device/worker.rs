@@ -119,18 +119,28 @@ pub type Restore = Box<dyn Fn(&DeviceInfo, &RawState, bool) -> Restoration + Sen
 
 /// Starts the worker. It stops once `emit` returns `false` or every command
 /// sender is dropped.
+pub fn spawn_joinable(
+    bus: Box<dyn Bus>,
+    restore: Restore,
+    pace: Pace,
+    emit: impl FnMut(Event) -> bool + Send + 'static,
+) -> (Sender<Command>, thread::JoinHandle<()>) {
+    let (sender, commands) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("vibefuse-device".into())
+        .spawn(move || Worker::new(bus, restore, pace, commands, emit).run())
+        .expect("failed to start the device thread");
+    (sender, handle)
+}
+
+#[cfg(test)]
 pub fn spawn(
     bus: Box<dyn Bus>,
     restore: Restore,
     pace: Pace,
     emit: impl FnMut(Event) -> bool + Send + 'static,
 ) -> Sender<Command> {
-    let (sender, commands) = mpsc::channel();
-    thread::Builder::new()
-        .name("vibefuse-device".into())
-        .spawn(move || Worker::new(bus, restore, pace, commands, emit).run())
-        .expect("failed to start the device thread");
-    sender
+    spawn_joinable(bus, restore, pace, emit).0
 }
 
 #[derive(PartialEq)]

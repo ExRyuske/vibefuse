@@ -48,7 +48,7 @@ jobs:
             if [ "$(git rev-parse HEAD)" != "${{ github.event.workflow_run.head_sha }}" ]; then
               echo "main has moved on since this CI run"
               release=false
-            elif [ -n "$last" ] && git diff --quiet "$last" HEAD -- src ui assets translations packaging build.rs Cargo.toml Cargo.lock; then
+            elif [ -n "$last" ] && git diff --quiet "$last" HEAD -- src ui driver assets translations packaging build.rs Cargo.toml Cargo.lock; then
               echo "The program has not changed since $last"
               release=false
             fi
