@@ -1,4 +1,4 @@
-# Raises the version, commits and tags it, builds the macOS and Windows
+# Raises the version, commits and tags it, builds the Linux and Windows
 # packages and publishes them on the Releases page. Runs by itself
 # once CI passes on main, as the next patch version, when the program has
 # changed since the last release. By hand (Actions → Release → Run workflow)
@@ -48,7 +48,7 @@ jobs:
             if [ "$(git rev-parse HEAD)" != "${{ github.event.workflow_run.head_sha }}" ]; then
               echo "main has moved on since this CI run"
               release=false
-            elif [ -n "$last" ] && git diff --quiet "$last" HEAD -- src ui driver assets translations packaging build.rs Cargo.toml Cargo.lock; then
+            elif [ -n "$last" ] && git diff --quiet "$last" HEAD -- src ui assets translations packaging build.rs Cargo.toml Cargo.lock; then
               echo "The program has not changed since $last"
               release=false
             fi
@@ -100,9 +100,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            package: UNIVERSAL=1 sh scripts/package.sh
-            targets: aarch64-apple-darwin, x86_64-apple-darwin
           - os: windows-latest
             package: sh scripts/package.sh
             targets: ""
@@ -125,7 +122,6 @@ jobs:
         with:
           name: package-${{ runner.os }}
           path: |
-            target/dist/VibeFuse-*.dmg
             target/dist/VibeFuse-*.exe
             target/dist/VibeFuse-*.tar.gz
             target/dist/THIRD-PARTY-NOTICES.txt

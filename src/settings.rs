@@ -115,8 +115,7 @@ impl Default for Settings {
     }
 }
 
-/// Where this app keeps its files: `~/Library/Application Support/VibeFuse`
-/// or `%APPDATA%\VibeFuse`.
+/// Where this app keeps its files: `~/.config/VibeFuse` or `%APPDATA%\VibeFuse`.
 pub fn app_dir() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("VibeFuse"))
 }
@@ -513,9 +512,6 @@ pub mod presets {
             "af.pref.xml",
         ];
         let mut roots = Vec::new();
-        if cfg!(target_os = "macos") {
-            roots.push(PathBuf::from("/Library"));
-        }
         for var in ["ProgramW6432", "ProgramFiles", "ProgramData"] {
             if let Some(dir) = std::env::var_os(var) {
                 roots.push(PathBuf::from(dir));

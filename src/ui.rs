@@ -29,7 +29,6 @@ use crate::settings::presets::{self, Snapshot};
 use crate::settings::{self, Accent, FirmwareCheck, Settings};
 use crate::tr;
 use crate::update;
-use crate::virtual_devices::{self, State as DevicesState};
 
 slint::include_modules!();
 
@@ -110,12 +109,10 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
     };
     // Before the device thread starts: it reports through the event loop,
     // which only exists once there is a backend.
-    select_backend(start == Start::Tray)?;
+    select_backend()?;
 
-    // Slint draws on the GPU (Skia on Metal on macOS, FemtoVG on OpenGL
-    // elsewhere): with moving meters that costs less than half the CPU of the
-    // software renderer, which redraws and copies the whole window every
-    // frame on macOS. Without a GPU both draw in software by themselves.
+    // Slint draws with FemtoVG on OpenGL and falls back to software rendering
+    // when no GPU is available.
     let (bus, restore): (Box<dyn device::Bus>, Restore) = match demo {
         Some(windows) => (
             Box::new(DemoBus::new(windows)),
@@ -126,18 +123,6 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
         ),
         None => (device::system_bus(), Box::new(settings::restore)),
     };
-    #[cfg(target_os = "macos")]
-    if demo.is_none() {
-        // The restarted audio server starts the mixer from scratch.
-        crate::virtual_devices::bridge::spawn(|| {
-            let _ = slint::invoke_from_event_loop(|| {
-                with(|c| {
-                    c.send(Command::Rescan);
-                    c.check_devices();
-                });
-            });
-        });
-    }
     let pace = if start == Start::Tray {
         Pace::Background
     } else {
@@ -150,9 +135,7 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
         .is_ok()
     });
     CONTROLLER.with(|c| *c.borrow_mut() = Some(Controller::new(commands, demo.is_some())));
-    // Looked up whenever the window opens.
-    with(|c| c.look_up_devices = true);
-    // The device thread reports at once unless the audio server hangs it.
+    // The device thread reports at once unless the driver or USB bus hangs.
     Timer::single_shot(WORKER_PATIENCE, || {
         with(|c| {
             if !c.heard_from_worker {
@@ -166,11 +149,6 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
     i18n::set(language);
 
     let tray = TrayHandle::new(show_window, hide_window, quit_app)?;
-    // On non-Windows targets, `Tray::new()` creates the first Slint component
-    // and Slint initializes its bundled translations there; re-apply the user's
-    // choice afterwards. On Windows, `show_window()` calls `i18n::sync()` after
-    // `App::new()` creates the first Slint component.
-    i18n::set(language);
     with(|c| c.tray = Some(tray.clone()));
     if start != Start::Tray {
         show_window();
@@ -182,11 +160,6 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
             with(Controller::load_effects);
         });
     }
-    // AppKit sets up its own Apple Event handlers while launching.
-    #[cfg(target_os = "macos")]
-    Timer::single_shot(Duration::ZERO, || {
-        crate::desktop::dock::on_reopen(show_window)
-    });
 
     slint::run_event_loop_until_quit()?;
     with(|c| {
@@ -202,23 +175,12 @@ struct TrayHandle {
     inner: Rc<crate::desktop::tray::WindowsTray>,
     #[cfg(target_os = "linux")]
     inner: Rc<crate::desktop::tray::LinuxTray>,
-    #[cfg(target_os = "macos")]
-    inner: Tray,
 }
 
 impl Clone for TrayHandle {
     fn clone(&self) -> Self {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            Self {
-                inner: Rc::clone(&self.inner),
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Self {
-                inner: self.inner.clone_strong(),
-            }
+        Self {
+            inner: Rc::clone(&self.inner),
         }
     }
 }
@@ -226,30 +188,14 @@ impl Clone for TrayHandle {
 impl TrayHandle {
     fn new(on_open: fn(), on_hide: fn(), on_quit: fn()) -> Result<Self, slint::PlatformError> {
         #[cfg(windows)]
-        {
-            let tray = crate::desktop::tray::WindowsTray::new(on_open, on_hide, on_quit)
-                .map_err(slint::PlatformError::Other)?;
-            Ok(Self {
-                inner: Rc::new(tray),
-            })
-        }
+        let tray = crate::desktop::tray::WindowsTray::new(on_open, on_hide, on_quit)
+            .map_err(slint::PlatformError::Other)?;
         #[cfg(target_os = "linux")]
-        {
-            let tray = crate::desktop::tray::LinuxTray::new(on_open, on_hide, on_quit)
-                .map_err(slint::PlatformError::Other)?;
-            Ok(Self {
-                inner: Rc::new(tray),
-            })
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let tray = Tray::new()?;
-            tray.set_monochrome(true);
-            tray.on_open_window(on_open);
-            tray.on_hide_window(on_hide);
-            tray.on_quit(on_quit);
-            Ok(Self { inner: tray })
-        }
+        let tray = crate::desktop::tray::LinuxTray::new(on_open, on_hide, on_quit)
+            .map_err(slint::PlatformError::Other)?;
+        Ok(Self {
+            inner: Rc::new(tray),
+        })
     }
 
     fn set_window_open(&self, open: bool) {
@@ -272,27 +218,7 @@ fn quit_app() {
     let _ = slint::quit_event_loop();
 }
 
-/// macOS: started in the tray, the app comes up without a Dock icon and
-/// leaves the focus where it is.
-#[cfg(target_os = "macos")]
-fn select_backend(hidden: bool) -> Result<(), slint::PlatformError> {
-    use slint::winit_030::winit::event_loop::EventLoop;
-    use slint::winit_030::winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-
-    let mut builder: slint::winit_030::EventLoopBuilder = EventLoop::with_user_event();
-    if hidden {
-        builder
-            .with_activation_policy(ActivationPolicy::Accessory)
-            .with_activate_ignoring_other_apps(false);
-    }
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .with_winit_event_loop_builder(builder)
-        .select()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn select_backend(_hidden: bool) -> Result<(), slint::PlatformError> {
+fn select_backend() -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new().select()?;
     #[cfg(target_os = "linux")]
     let _ = slint::set_xdg_app_id("cc.yeru.vibefuse");
@@ -325,8 +251,6 @@ fn show_window() {
         eprintln!("the window did not open: {error}");
         return;
     }
-    #[cfg(target_os = "macos")]
-    crate::desktop::dock::show_in_dock(true);
     #[cfg(windows)]
     with(|c| {
         if let Some(tray) = &c.tray {
@@ -380,19 +304,10 @@ fn raise_winit_window(window: &slint::winit_030::winit::window::Window) {
         }
         window.focus_window();
     }
-    #[cfg(target_os = "macos")]
-    {
-        crate::desktop::dock::show_in_dock(true);
-        window.focus_window();
-    }
     #[cfg(target_os = "linux")]
     {
         window.focus_window();
         crate::desktop::window::bring_to_front();
-    }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    {
-        window.focus_window();
     }
 }
 
@@ -416,8 +331,6 @@ fn close_window() {
             tray.ensure_present();
         }
     });
-    #[cfg(target_os = "macos")]
-    crate::desktop::dock::show_in_dock(false);
 }
 
 thread_local! {
@@ -486,8 +399,6 @@ fn connect(app: &App) {
     app.on_leave_storage(handler(|c| c.send(Command::LeaveStorageMode)));
     app.on_check_firmware(handler(Controller::check_firmware));
     app.on_toggle_autostart(handler(Controller::toggle_autostart));
-    app.on_install_devices(handler(|c| c.change_devices(true)));
-    app.on_remove_devices(handler(|c| c.change_devices(false)));
     app.on_open_firmware_page(handler(|c| {
         if let Err(error) = firmware::open_page() {
             c.fail(error);
@@ -906,12 +817,6 @@ struct Controller {
     sources: Rc<VecModel<SourceView>>,
     names: Names,
     autostart: bool,
-    devices: DevicesState,
-    /// Tells the latest lookup of the virtual devices from older ones.
-    devices_lookup: u64,
-    /// Off in tests, which set the state themselves.
-    look_up_devices: bool,
-    devices_busy: bool,
     /// The device thread has reported at least once.
     heard_from_worker: bool,
     /// The last text typed as the accent color was one.
@@ -1036,10 +941,6 @@ impl Controller {
             sources: Rc::new(VecModel::default()),
             names: Names::default(),
             autostart: autostart::is_enabled(),
-            devices: DevicesState::Checking,
-            devices_lookup: 0,
-            look_up_devices: false,
-            devices_busy: false,
             heard_from_worker: false,
             accent_hex_valid: true,
             asio: None,
@@ -1084,7 +985,6 @@ impl Controller {
         if self.status == STATUS_CONNECTED {
             self.firmware_on_connect();
         }
-        self.check_devices();
         self.push();
     }
 
@@ -1435,65 +1335,6 @@ impl Controller {
         }
     }
 
-    /// Installs or removes the virtual devices. macOS asks for the
-    /// administrator's password meanwhile, so this runs on its own thread.
-    fn change_devices(&mut self, install: bool) {
-        if self.devices_busy {
-            return;
-        }
-        self.devices_busy = true;
-        std::thread::spawn(move || {
-            let result = if install {
-                virtual_devices::install()
-            } else {
-                virtual_devices::remove()
-            };
-            let _ = slint::invoke_from_event_loop(move || {
-                with(|c| c.on_devices_changed(install, result));
-            });
-        });
-        self.push();
-    }
-
-    /// Looks the virtual devices up on another thread: the audio server
-    /// answers that, and it may hang.
-    fn check_devices(&mut self) {
-        if !self.look_up_devices {
-            return;
-        }
-        self.devices_lookup += 1;
-        let lookup = self.devices_lookup;
-        virtual_devices::state_in_background(move |state| {
-            let _ = slint::invoke_from_event_loop(move || {
-                with(|c| {
-                    if c.devices_lookup == lookup {
-                        c.devices = state;
-                        c.push();
-                    }
-                });
-            });
-        });
-    }
-
-    fn on_devices_changed(&mut self, installed: bool, result: Result<(), String>) {
-        self.devices_busy = false;
-        self.check_devices();
-        match result {
-            Ok(()) => {
-                self.notify(if installed {
-                    tr!("Virtual outputs installed")
-                } else {
-                    tr!("Virtual outputs removed")
-                });
-                // The device comes back with or without the mixer.
-                self.send(Command::Rescan);
-            }
-            Err(error) if error == virtual_devices::CANCELED => {}
-            Err(error) => self.notify(tr!("Failed: {}", error)),
-        }
-        self.push();
-    }
-
     fn set_language(&mut self, language: Language) {
         if self.settings.language != language {
             self.settings.language = language;
@@ -1700,11 +1541,6 @@ impl Controller {
     /// Pushes the model into the window, if it is open. Unchanged values
     /// cost nothing.
     fn push(&mut self) {
-        // Also without a window: the input is heard from the tray too.
-        #[cfg(target_os = "macos")]
-        crate::virtual_devices::bridge::monitor_input(
-            self.mixer && self.status == STATUS_CONNECTED && self.sls.input_monitored(),
-        );
         self.sync_effects();
         let Some(app) = self.app.as_ref().map(ComponentHandle::clone_strong) else {
             return;
@@ -1776,19 +1612,6 @@ impl Controller {
         });
         app.set_accent_hex(self.settings.custom_accent.trim_start_matches('#').into());
         app.set_accent_hex_valid(self.accent_hex_valid);
-        let (mut text, install, removable) = self.devices.describe();
-        if self.devices_busy {
-            text = if cfg!(target_os = "macos") {
-                tr!("Waiting for the administrator password…")
-            } else {
-                tr!("Working…")
-            };
-        }
-        app.set_devices_supported(self.devices != DevicesState::Unsupported);
-        app.set_devices_text(text.into());
-        app.set_devices_install(install.into());
-        app.set_devices_removable(removable);
-        app.set_devices_busy(self.devices_busy);
 
         let mix = &self.mix;
         app.set_loopback(mix.enabled);
@@ -1970,7 +1793,7 @@ impl Controller {
         self.fx_ticks = self.fx_ticks.wrapping_add(1);
         if self.effects_page_open()
             && self.fx_ticks.is_multiple_of(FX_OUTPUT_TICKS)
-            && (cfg!(target_os = "macos") || self.fx_outputs.is_empty())
+            && (cfg!(target_os = "linux") || self.fx_outputs.is_empty())
         {
             fx::output::refresh();
         }
@@ -2026,17 +1849,7 @@ impl Controller {
                 return problem.clone();
             }
         }
-        if cfg!(target_os = "macos") {
-            if self.settings.effects.output.is_some() {
-                tr!(
-                    "Input 1 plays on the chosen output with these effects. A VibeFuse device brings it into the mixer as a strip of its own."
-                )
-            } else {
-                tr!(
-                    "Choose where the effects play: the MiniFuse to hear yourself, or a VibeFuse device to have them in the mixer."
-                )
-            }
-        } else if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux") {
             if self.settings.effects.output.is_some() {
                 tr!("Input 1 plays on the chosen output with these effects.")
             } else {
@@ -2747,27 +2560,9 @@ mod tests {
     }
 
     #[test]
-    fn virtual_devices_are_offered_in_settings() {
+    fn autostart_is_offered_in_settings() {
         let (app, _rx) = setup();
         app.set_settings_open(true);
-        with(|c| {
-            c.devices = DevicesState::Missing;
-            c.push();
-        });
-        assert!(control(&app, "Install…").is_some());
-        assert!(control(&app, "Remove").is_none());
-        with(|c| {
-            c.devices = DevicesState::Ready;
-            c.push();
-        });
-        assert!(control(&app, "Install…").is_none());
-        assert!(control(&app, "Remove").is_some());
-        with(|c| {
-            c.devices = DevicesState::Unsupported;
-            c.push();
-        });
-        assert!(!app.get_devices_supported());
-        assert!(control(&app, "Remove").is_none());
         assert!(control(&app, "Start at login").is_some());
     }
 

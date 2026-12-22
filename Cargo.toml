@@ -11,12 +11,10 @@ categories = ["multimedia::audio"]
 publish = false
 
 [dependencies]
-# macOS draws with Skia on Metal (Apple has deprecated OpenGL), which falls
-# back to drawing in software by itself. Windows uses FemtoVG on OpenGL, as
-# cheap there, with Slint's software renderer as the fallback; the build
-# also stays one file without the Visual C++ runtime that Skia needs.
-# `system-tray` brings Slint's own tray icon (AppKit, Shell_NotifyIcon).
-slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "accessibility", "system-tray", "unstable-winit-030"] }
+# Linux and Windows draw with FemtoVG on OpenGL, with Slint's software
+# renderer as the fallback; Windows stays one file without the Visual C++
+# runtime that Skia needs. Both platforms use native tray icons (`desktop.rs`).
+slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "software-renderer-systemfonts", "software-renderer-path", "accessibility", "unstable-winit-030"] }
 rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,19 +26,10 @@ vst3 = "0.3"
 libloading = "0.9"
 rtrb = "0.4"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-slint = { version = "1.18", default-features = false, features = ["renderer-skia"] }
-objc2 = "0.6"
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-slint = { version = "1.18", default-features = false, features = ["renderer-femtovg", "renderer-software", "software-renderer-systemfonts", "software-renderer-path"] }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"] }
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 png = "0.18"
-
-[target.'cfg(not(windows))'.dependencies]
 rusb = { version = "0.9", features = ["vendored"] }
 
 [target.'cfg(windows)'.dependencies]

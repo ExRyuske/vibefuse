@@ -15,62 +15,9 @@ fn main() {
     slint_build::compile_with_config("ui/app.slint", config)
         .expect("failed to compile ui/app.slint");
 
-    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("macos") => build_mixer_driver(),
-        Ok("windows") => embed_windows_resources(),
-        _ => {}
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_windows_resources();
     }
-}
-
-fn run(command: &mut Command) {
-    let status = command
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run {command:?}: {e}"));
-    assert!(status.success(), "{command:?} failed");
-}
-
-/// Builds the audio server plug-in with the virtual devices (embedded in
-/// the app, which installs it) and the program that tests it.
-fn build_mixer_driver() {
-    for file in ["VibeFuseMixer.c", "Info.plist", "test_mixer.c"] {
-        println!("cargo:rerun-if-changed=driver/macos/{file}");
-    }
-    let out = std::env::var("OUT_DIR").expect("OUT_DIR");
-    let bundle = Path::new(&out).join("VibeFuseMixer.driver");
-    let contents = bundle.join("Contents");
-    let _ = std::fs::remove_dir_all(&bundle);
-    std::fs::create_dir_all(contents.join("MacOS")).expect("bundle directory");
-    std::fs::copy("driver/macos/Info.plist", contents.join("Info.plist")).expect("Info.plist");
-
-    let flags = [
-        "-std=c11",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wno-four-char-constants",
-        "-Wno-multichar",
-        "-mmacosx-version-min=11.0",
-        "-framework",
-        "CoreAudio",
-        "-framework",
-        "CoreFoundation",
-    ];
-    run(Command::new("clang")
-        .args(flags)
-        .args(["-bundle", "-arch", "arm64", "-arch", "x86_64", "-o"])
-        .arg(contents.join("MacOS/VibeFuseMixer"))
-        .arg("driver/macos/VibeFuseMixer.c"));
-    // coreaudiod only loads signed code; an ad-hoc signature is enough for a
-    // plug-in installed on this machine.
-    run(Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&bundle));
-    run(Command::new("clang")
-        .args(flags)
-        .arg("-o")
-        .arg(Path::new(&out).join("test_mixer"))
-        .arg("driver/macos/test_mixer.c"));
 }
 
 /// The .exe's manifest: it runs as the user who starts it (without the

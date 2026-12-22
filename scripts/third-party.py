@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes THIRD-PARTY-NOTICES.txt: the license of every crate compiled into
-VibeFuse on macOS or Windows, with the license files the crates ship.
+VibeFuse on Linux or Windows, with the license files the crates ship.
 
 Texts several crates share verbatim are printed once at the end. The
 packaging script runs it; by hand, from the repository root:
@@ -15,17 +15,12 @@ import re
 import subprocess
 import sys
 
-TARGETS = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+TARGETS = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 OUT = sys.argv[1] if len(sys.argv) > 1 else "THIRD-PARTY-NOTICES.txt"
 LICENSE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)", re.IGNORECASE)
 # Code compiled from sources bundled inside a crate, under its own license.
 BUNDLED = {
     "libusb1-sys": ["libusb/COPYING"],
-}
-# Libraries inside prebuilt binaries a crate downloads, with their texts
-# (Skia's build of skia-bindings: the macOS renderer).
-PREBUILT = {
-    "skia-bindings": "packaging/skia-licenses.txt",
 }
 
 
@@ -115,10 +110,7 @@ def main():
                 lines.append(f"{file}: text {shared[key][0].split(']')[0]}] at the end of this file")
             else:
                 lines.append(f"\n--- {file} ---\n{texts[key][1]}")
-        if name in PREBUILT:
-            with open(PREBUILT[name], encoding="utf-8") as f:
-                lines.append("\n" + f.read().strip())
-        if not files and name not in PREBUILT:
+        if not files:
             lines.append("(The crate ships no license file; its license is named above.)")
         sections.append("\n".join(lines))
 
@@ -127,7 +119,7 @@ def main():
         "Each is used under the license named with it.\n\n"
         "Slint (https://slint.dev) is used under the GNU General Public License 3.0,\n"
         "one of the licenses it is offered under, like VibeFuse itself.\n"
-        "libusb (macOS) is compiled in under the GNU Lesser General Public\n"
+        "libusb (Linux) is compiled in under the GNU Lesser General Public\n"
         "License 2.1 or later; its source is part of the libusb1-sys crate, and the\n"
         "source of VibeFuse lets you rebuild the program with a modified libusb.\n"
     )

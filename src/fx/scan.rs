@@ -11,40 +11,6 @@ use std::path::{Path, PathBuf};
 use super::graph::PluginFormat;
 use super::{Descriptor, Format};
 
-/// Where each format installs its plug-ins.
-#[cfg(target_os = "macos")]
-pub fn default_paths(format: Format) -> Vec<PathBuf> {
-    let home = dirs::home_dir().unwrap_or_default();
-    let library = |dir: &str| {
-        vec![
-            PathBuf::from("/Library/Audio/Plug-Ins").join(dir),
-            home.join("Library/Audio/Plug-Ins").join(dir),
-        ]
-    };
-    match format {
-        Format::Vst3 => library("VST3"),
-        Format::Vst2 => library("VST"),
-        Format::Ladspa => {
-            let mut paths: Vec<PathBuf> = std::env::var_os("LADSPA_PATH")
-                .map(|value| std::env::split_paths(&value).collect())
-                .unwrap_or_default();
-            paths.extend(library("LADSPA"));
-            paths.extend(
-                [
-                    ".ladspa",
-                    "/usr/local/lib/ladspa",
-                    "/opt/homebrew/lib/ladspa",
-                ]
-                .into_iter()
-                .map(|dir| home.join(dir)),
-            );
-            paths
-        }
-        // Audio Units are registered with the system, not looked for.
-        Format::Au => Vec::new(),
-    }
-}
-
 /// Where each format installs its plug-ins on Linux.
 #[cfg(target_os = "linux")]
 pub fn default_paths(format: Format) -> Vec<PathBuf> {
@@ -116,7 +82,7 @@ pub fn default_paths(format: Format) -> Vec<PathBuf> {
 }
 
 /// Files under `roots` that look like plug-ins of `format`. Bundles are
-/// directories (`.vst3`, `.vst` on macOS) and are not entered.
+/// directories (`.vst3`) and are not entered.
 pub fn candidates(format: Format, roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for root in roots {

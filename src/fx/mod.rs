@@ -1,5 +1,5 @@
-//! Effects on the microphone: a chain of VST3, VST2, Audio Unit (macOS) and
-//! LADSPA plug-ins on Input 1, before it reaches the mixes.
+//! Effects on the microphone: a chain of VST3, VST2 and LADSPA plug-ins on
+//! Input 1, before it reaches the mixes.
 //!
 //! The chain runs in the callback of a stream that takes the input and plays
 //! the result on the output the user picked ([`output`]), so it adds no
@@ -13,8 +13,6 @@ mod scan;
 
 #[cfg(windows)]
 pub mod asio;
-#[cfg(target_os = "macos")]
-mod au;
 mod ladspa;
 pub mod output;
 mod vst2;
@@ -38,18 +36,14 @@ pub(crate) use ladspa::tests::build_amplifier;
 pub enum Format {
     Vst3,
     Vst2,
-    /// Audio Units, macOS only.
+    /// Audio Units, kept only so exported chains from macOS still parse.
     Au,
     Ladspa,
 }
 
 impl Format {
     /// The formats of this system, in the order the list shows them.
-    pub const ALL: &[Format] = if cfg!(target_os = "macos") {
-        &[Format::Vst3, Format::Au, Format::Vst2, Format::Ladspa]
-    } else {
-        &[Format::Vst3, Format::Vst2, Format::Ladspa]
-    };
+    pub const ALL: &[Format] = &[Format::Vst3, Format::Vst2, Format::Ladspa];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -65,10 +59,9 @@ impl Format {
         match self {
             Format::Vst3 => &["vst3"],
             Format::Vst2 if cfg!(windows) => &["dll"],
-            Format::Vst2 if cfg!(target_os = "linux") => &["so"],
-            Format::Vst2 => &["vst"],
+            Format::Vst2 => &["so"],
             Format::Ladspa if cfg!(windows) => &["dll"],
-            Format::Ladspa => &["so", "dylib"],
+            Format::Ladspa => &["so"],
             Format::Au => &[],
         }
     }
@@ -102,14 +95,10 @@ impl Descriptor {
         if self.format != Format::Au && !self.path.exists() {
             return Err(crate::tr!("Not installed"));
         }
-        match self.format {
-            #[cfg(target_os = "macos")]
-            Format::Au => au::instantiate(self),
-            format => format
-                .backend()
-                .ok_or_else(|| format!("{}: not supported here", format.label()))?
-                .instantiate(self, rate),
-        }
+        self.format
+            .backend()
+            .ok_or_else(|| format!("{}: not supported here", self.format.label()))?
+            .instantiate(self, rate)
     }
 }
 
@@ -653,7 +642,7 @@ impl Effects {
     /// parameters and state do not carry over.
     pub fn resolve(&mut self, chain: &mut [Entry]) {
         let missing = |entry: &Entry| match entry.format {
-            Format::Au => !cfg!(target_os = "macos"),
+            Format::Au => true,
             _ => !entry.path.exists(),
         };
         if !chain.iter().any(missing) {
@@ -711,8 +700,6 @@ impl Effects {
             })
             .collect();
         let mut found = cache.scan(&jobs, fresh);
-        #[cfg(target_os = "macos")]
-        found.extend(au::list());
         found.retain(|d| !d.is_instrument);
         found.sort_by(|a, b| {
             let order = |f: Format| Format::ALL.iter().position(|&x| x == f);

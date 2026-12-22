@@ -1916,8 +1916,7 @@ export component App inherits Window {
     in property <float> meter-left: -60;
     in property <float> meter-right: -60;
 
-    // Software mixer: the Windows driver's, or the virtual devices of this
-    // app on macOS.
+    // Software mixer of the Windows driver.
     in property <bool> mixer;
     in property <[string]> mix-names;
     in property <int> mix-index;
@@ -1945,13 +1944,6 @@ export component App inherits Window {
     in property <[string]> asio-sizes;
     in property <int> asio-index: -1;
     in property <bool> asio-safe;
-    // Virtual devices (macOS)
-    in property <bool> devices-supported;
-    in property <string> devices-text;
-    // Text of the install button; empty hides it.
-    in property <string> devices-install;
-    in property <bool> devices-removable;
-    in property <bool> devices-busy;
     in property <string> autostart-text;
     in property <bool> autostart;
     in property <string> version;
@@ -2008,8 +2000,6 @@ export component App inherits Window {
     callback open-app-update-page();
     callback asio-size-selected(int);
     callback toggle-asio-safe();
-    callback install-devices();
-    callback remove-devices();
     callback toggle-autostart();
     callback fx-opened();
     callback fx-toggle();
@@ -2192,36 +2182,6 @@ export component App inherits Window {
                             on: root.autostart;
                             toggled => {
                                 root.toggle-autostart();
-                            }
-                        }
-                    }
-                }
-
-                if root.devices-supported: Divider { }
-
-                if root.devices-supported: SettingRow {
-                    title: @tr("Virtual outputs");
-                    detail: root.devices-text;
-
-                    if root.devices-removable: VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: @tr("Remove");
-                            enabled: !root.devices-busy;
-                            clicked => {
-                                root.remove-devices();
-                            }
-                        }
-                    }
-
-                    if root.devices-install != "": VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: root.devices-install;
-                            primary: true;
-                            enabled: !root.devices-busy;
-                            clicked => {
-                                root.install-devices();
                             }
                         }
                     }
@@ -2989,45 +2949,6 @@ export component App inherits Window {
             color: Theme.amber;
             font-size: 11px;
             wrap: word-wrap;
-        }
-    }
-}
-
-// The icon in the menu bar (macOS) or the notification area (Windows).
-// Closing the window leaves the app running here.
-export component Tray inherits SystemTrayIcon {
-    // macOS draws menu bar icons in one color that follows the bar.
-    in property <bool> monochrome;
-    in property <bool> window-open;
-    callback open-window();
-    callback hide-window();
-    callback quit();
-
-    icon: !root.monochrome ? @image-url("../assets/tray-color.png") : (Palette.color-scheme == ColorScheme.dark ? @image-url("../assets/tray-white.png") : @image-url("../assets/tray-black.png"));
-    tooltip: "VibeFuse";
-    clicked => {
-        root.open-window();
-    }
-
-    Menu {
-        MenuItem {
-            title: root.window-open ? @tr("Hide VibeFuse") : @tr("Show VibeFuse");
-            activated => {
-                if root.window-open {
-                    root.hide-window();
-                } else {
-                    root.open-window();
-                }
-            }
-        }
-
-        MenuSeparator { }
-
-        MenuItem {
-            title: @tr("Quit");
-            activated => {
-                root.quit();
-            }
         }
     }
 }

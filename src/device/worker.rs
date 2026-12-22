@@ -42,8 +42,6 @@ pub enum Command {
     },
     LeaveStorageMode,
     Pace(Pace),
-    /// Connect again, e.g. after the virtual devices were installed.
-    Rescan,
 }
 
 /// How closely a connected device is followed.
@@ -583,10 +581,6 @@ impl<E: FnMut(Event) -> bool> Worker<E> {
                 Command::Pace(pace) => {
                     self.pace = pace;
                     self.next_meters = Instant::now();
-                }
-                Command::Rescan => {
-                    self.disconnect();
-                    self.next_scan = Instant::now();
                 }
             }
         }

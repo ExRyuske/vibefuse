@@ -1,5 +1,5 @@
-//! How VibeFuse lives on the desktop: one copy per user, the login item, the
-//! tray and, on macOS, the Dock icon.
+//! How VibeFuse lives on the desktop: one copy per user, autostart, and the
+//! tray icon.
 
 #[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
@@ -183,9 +183,10 @@ pub mod instance {
 }
 
 pub mod autostart {
-    //! Starting VibeFuse at login, in the tray without a window: a LaunchAgent
-    //! on macOS, the `Run` key of the registry on Windows. Switching it only
-    //! changes the registration; the running app is left alone.
+    //! Starting VibeFuse at login, in the tray without a window: an XDG
+    //! desktop entry on Linux, the `Run` key of the registry on Windows.
+    //! Switching it only changes the registration; the running app is left
+    //! alone.
 
     use std::path::PathBuf;
 
@@ -196,18 +197,14 @@ pub mod autostart {
 
     /// The detail line of the setting.
     pub fn description() -> String {
-        if cfg!(target_os = "macos") {
-            tr!("Starts hidden in the menu bar.")
-        } else {
-            tr!("Starts hidden in the tray.")
-        }
+        tr!("Starts hidden in the tray.")
     }
 
     fn executable() -> Result<PathBuf, String> {
         std::env::current_exe().map_err(|e| format!("no path to the program: {e}"))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -215,70 +212,11 @@ pub mod autostart {
         std::fs::write(path, text).map_err(|e| e.to_string())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn remove(path: Option<PathBuf>) -> Result<(), String> {
         match path {
             Some(path) if path.exists() => std::fs::remove_file(path).map_err(|e| e.to_string()),
             _ => Ok(()),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    mod platform {
-        use super::*;
-
-        const LABEL: &str = "cc.yeru.vibefuse.login";
-
-        fn plist() -> Option<PathBuf> {
-            Some(
-                dirs::home_dir()?
-                    .join("Library/LaunchAgents")
-                    .join(format!("{LABEL}.plist")),
-            )
-        }
-
-        pub fn is_enabled() -> bool {
-            plist().is_some_and(|path| path.exists())
-        }
-
-        /// launchd reads the file at the next login; loading it now would start
-        /// a second copy.
-        pub fn enable() -> Result<(), String> {
-            let path = plist().ok_or("no home folder")?;
-            let exe = executable()?;
-            let escape = |s: &str| {
-                s.replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
-            };
-            let text = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-    <plist version="1.0">
-    <dict>
-    	<key>Label</key>
-    	<string>{LABEL}</string>
-    	<key>ProgramArguments</key>
-    	<array>
-    		<string>{}</string>
-    		<string>{BACKGROUND}</string>
-    	</array>
-    	<key>RunAtLoad</key>
-    	<true/>
-    	<key>LimitLoadToSessionType</key>
-    	<string>Aqua</string>
-    	<key>ProcessType</key>
-    	<string>Interactive</string>
-    </dict>
-    </plist>
-    "#,
-                escape(&exe.to_string_lossy())
-            );
-            write(&path, &text)
-        }
-
-        pub fn disable() -> Result<(), String> {
-            remove(plist())
         }
     }
 
@@ -436,96 +374,6 @@ pub mod autostart {
     }
 
     pub use platform::{disable, enable, is_enabled};
-}
-
-#[cfg(target_os = "macos")]
-pub mod dock {
-    //! macOS: the Dock icon is there only while the window is, and opening the
-    //! app again (Finder, Spotlight, Launchpad) while it sits in the menu bar
-    //! brings the window back. winit handles neither, so this talks to AppKit.
-
-    use std::sync::OnceLock;
-
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, NSObject};
-    use objc2::{AllocAnyThread, MainThreadMarker, define_class, msg_send, sel};
-
-    /// `NSApplicationActivationPolicyRegular` and `…Accessory`.
-    const POLICY_REGULAR: isize = 0;
-    const POLICY_ACCESSORY: isize = 1;
-    /// The "reopen application" Apple Event: `kCoreEventClass`, `kAEReopenApplication`.
-    const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
-    const REOPEN_APPLICATION: u32 = u32::from_be_bytes(*b"rapp");
-
-    static ON_REOPEN: OnceLock<fn()> = OnceLock::new();
-
-    define_class!(
-        #[unsafe(super(NSObject))]
-        #[name = "VibeFuseReopenHandler"]
-        struct ReopenHandler;
-
-        impl ReopenHandler {
-            #[unsafe(method(handleReopen:withReplyEvent:))]
-            fn handle_reopen(&self, _event: &AnyObject, _reply: &AnyObject) {
-                if let Some(reopen) = ON_REOPEN.get() {
-                    reopen();
-                }
-            }
-        }
-    );
-
-    /// The app object; AppKit may only be used from the main thread (tests run
-    /// elsewhere).
-    fn application() -> Option<Retained<AnyObject>> {
-        MainThreadMarker::new()?;
-        let class = AnyClass::get(c"NSApplication")?;
-        // SAFETY: `sharedApplication` returns the app object, creating it if needed.
-        unsafe { msg_send![class, sharedApplication] }
-    }
-
-    /// Shows or hides the Dock icon; showing it also brings the app to the front.
-    pub fn show_in_dock(visible: bool) {
-        let Some(app) = application() else { return };
-        let policy = if visible {
-            POLICY_REGULAR
-        } else {
-            POLICY_ACCESSORY
-        };
-        // SAFETY: documented NSApplication methods, on the main thread.
-        unsafe {
-            let _: bool = msg_send![&*app, setActivationPolicy: policy];
-            if visible {
-                let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
-            }
-        }
-    }
-
-    /// Calls `reopen` when the app is opened again while it runs. Call once the
-    /// event loop runs: AppKit installs its own handler while launching.
-    pub fn on_reopen(reopen: fn()) {
-        if ON_REOPEN.set(reopen).is_err() {
-            return;
-        }
-        let Some(class) = AnyClass::get(c"NSAppleEventManager") else {
-            return;
-        };
-        // SAFETY: a plain NSObject subclass; the handler lives as long as the
-        // process (forgotten below), as the event manager does not retain it.
-        unsafe {
-            let handler: Retained<ReopenHandler> = msg_send![ReopenHandler::alloc(), init];
-            let manager: Option<Retained<AnyObject>> = msg_send![class, sharedAppleEventManager];
-            if let Some(manager) = manager {
-                let _: () = msg_send![
-                    &*manager,
-                    setEventHandler: &*handler,
-                    andSelector: sel!(handleReopen:withReplyEvent:),
-                    forEventClass: CORE_EVENT_CLASS,
-                    andEventID: REOPEN_APPLICATION
-                ];
-            }
-            std::mem::forget(handler);
-        }
-    }
 }
 
 #[cfg(windows)]

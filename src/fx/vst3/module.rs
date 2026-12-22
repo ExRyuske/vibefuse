@@ -1,12 +1,12 @@
 //! Loading a VST3 module and getting its factory. A module is a bundle,
-//! `Name.vst3`, with the binary in `Contents/MacOS`, `Contents/x86_64-linux`,
-//! or `Contents/x86_64-win`; old Windows plug-ins are a single file.
+//! `Name.vst3`, with the binary in `Contents/x86_64-linux` or
+//! `Contents/x86_64-win`; old Windows plug-ins are a single file.
 //!
 //! A module, once loaded, stays loaded. Plug-ins leave work behind on
 //! system queues (license and update checks) that calls into them after
 //! their instance is gone; with the module shut down that crashes the app.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,8 +26,6 @@ pub struct Module {
     factory: Option<ComPtr<IPluginFactory>>,
     path: PathBuf,
     exit: Option<ExitFn>,
-    #[cfg(target_os = "macos")]
-    _bundle: mac::Bundle,
     _library: libloading::Library,
 }
 
@@ -59,8 +57,6 @@ impl Module {
         // SAFETY: loading foreign code is what hosting plug-ins is.
         let library =
             unsafe { libloading::Library::new(&binary) }.map_err(|e| fail(&e.to_string()))?;
-        #[cfg(target_os = "macos")]
-        let bundle = mac::Bundle::open(path);
         // SAFETY: the entry points' signatures are VST3's; the entry is
         // optional and must come before the factory.
         #[cfg(target_os = "linux")]
@@ -75,25 +71,15 @@ impl Module {
             }
             library
         };
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(windows)]
         unsafe {
-            #[cfg(target_os = "macos")]
-            if let Ok(entry) =
-                library.get::<unsafe extern "C" fn(*const c_void) -> bool>(b"bundleEntry\0")
-                && !entry(bundle.as_ptr())
-            {
-                return Err(fail("the module did not start"));
-            }
-            #[cfg(windows)]
             if let Ok(entry) = library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0")
                 && !entry()
             {
                 return Err(fail("the module did not start"));
             }
         }
-        let exit_name: &[u8] = if cfg!(target_os = "macos") {
-            b"bundleExit\0"
-        } else if cfg!(target_os = "linux") {
+        let exit_name: &[u8] = if cfg!(target_os = "linux") {
             b"ModuleExit\0"
         } else {
             b"ExitDll\0"
@@ -111,8 +97,6 @@ impl Module {
             factory: Some(factory),
             path: path.to_path_buf(),
             exit,
-            #[cfg(target_os = "macos")]
-            _bundle: bundle,
             _library: library,
         })
     }
@@ -142,8 +126,6 @@ fn binary(path: &Path) -> Result<PathBuf> {
     if path.is_file() {
         return Ok(path.to_path_buf());
     }
-    #[cfg(target_os = "macos")]
-    let (dir, extension) = (path.join("Contents").join("MacOS"), None);
     #[cfg(all(windows, target_arch = "x86_64"))]
     let (dir, extension) = (path.join("Contents").join("x86_64-win"), Some("vst3"));
     #[cfg(all(windows, target_arch = "aarch64"))]
@@ -175,62 +157,4 @@ fn binary(path: &Path) -> Result<PathBuf> {
                 })
         })
         .ok_or_else(|| format!("no binary in {}", dir.display()))
-}
-
-#[cfg(target_os = "macos")]
-mod mac {
-    //! `bundleEntry` takes the module's `CFBundleRef`: plug-ins find their
-    //! resources through it.
-
-    use std::ffi::c_void;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFURLCreateFromFileSystemRepresentation(
-            allocator: *const c_void,
-            path: *const u8,
-            length: isize,
-            directory: u8,
-        ) -> *const c_void;
-        fn CFBundleCreate(allocator: *const c_void, url: *const c_void) -> *const c_void;
-        fn CFRelease(object: *const c_void);
-    }
-
-    pub struct Bundle(*const c_void);
-
-    impl Bundle {
-        pub fn open(path: &Path) -> Self {
-            let bytes = path.as_os_str().as_bytes();
-            // SAFETY: plain CoreFoundation calls; both results are owned.
-            unsafe {
-                let url = CFURLCreateFromFileSystemRepresentation(
-                    std::ptr::null(),
-                    bytes.as_ptr(),
-                    bytes.len() as isize,
-                    1,
-                );
-                if url.is_null() {
-                    return Self(std::ptr::null());
-                }
-                let bundle = CFBundleCreate(std::ptr::null(), url);
-                CFRelease(url);
-                Self(bundle)
-            }
-        }
-
-        pub fn as_ptr(&self) -> *const c_void {
-            self.0
-        }
-    }
-
-    impl Drop for Bundle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: owned since `open`.
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
 }

@@ -1,6 +1,6 @@
 //! The chain on the audio side: the plug-ins in order, run on the
-//! microphone by whatever carries it (the bridge on macOS, the ASIO stream
-//! on Windows).
+//! microphone by whatever carries it (the PipeWire/PulseAudio stream on
+//! Linux, the ASIO stream on Windows).
 //!
 //! The window changes the chain under the same lock the audio thread takes
 //! for each block. The audio thread only tries it: while the window holds it

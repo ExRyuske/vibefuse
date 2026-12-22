@@ -358,16 +358,6 @@ impl Sls {
         }
     }
 
-    /// Whether the card's input is heard on its outputs: the "Monitor &
-    /// Phones" mix has it on. Something must run the card for that: the
-    /// bridge on macOS.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn input_monitored(&self) -> bool {
-        let mix = &self.mixes[0];
-        let input = &mix.sources[INPUT_1];
-        !input.muted && input.level_db > LEVEL_MIN && mix.output_db > LEVEL_MIN
-    }
-
     pub fn source_gains(&self, mix: usize, source: usize) -> Gains {
         let s = self.mixes[mix].sources[source];
         let level = level_gain(s.level_db);
@@ -733,34 +723,6 @@ mod tests {
         });
         assert_eq!(sls.mixes[0].sources[INPUT_1].pan(false), 0.25);
         assert_eq!(sls.mixes[0].sources[INPUT_1].pan_right, 1.0);
-    }
-
-    #[test]
-    fn the_input_is_monitored_while_heard_in_monitor_and_phones() {
-        let mut sls = Sls::default();
-        assert!(!sls.input_monitored(), "the factory preset mutes it");
-        let mute = |muted| SlsControl::Mute {
-            mix: 0,
-            source: INPUT_1,
-            muted,
-        };
-        sls.apply(mute(false));
-        assert!(sls.input_monitored());
-        sls.apply(SlsControl::Output {
-            mix: 0,
-            db: LEVEL_MIN,
-        });
-        assert!(!sls.input_monitored());
-        let mut other = Sls::default();
-        other.apply(SlsControl::Mute {
-            mix: 1,
-            source: INPUT_1,
-            muted: false,
-        });
-        assert!(
-            !other.input_monitored(),
-            "recording mixes run with their apps"
-        );
     }
 
     #[test]

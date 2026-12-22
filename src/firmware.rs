@@ -4,7 +4,7 @@
 //! The same information is public: Arturia's resources page for the
 //! MiniFuse links the newest firmware file
 //! (`MiniFuse1_Firmware_Update_1_5_0_212_win.mf`). The page is fetched by
-//! the system (`curl` on macOS and Linux, WinHTTP on Windows), which keeps a TLS
+//! the system (`curl` on Linux, WinHTTP on Windows), which keeps a TLS
 //! stack out of this program. Updating itself is left to the official tools
 //! linked from the same page.
 
@@ -66,7 +66,7 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
     platform::open(url).map_err(|error| tr!("Couldn't open the browser: {}", error))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod platform {
     use std::process::{Command, Stdio};
 
@@ -98,12 +98,7 @@ mod platform {
     }
 
     pub fn open(url: &str) -> Result<(), String> {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        Command::new(opener)
+        Command::new("xdg-open")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

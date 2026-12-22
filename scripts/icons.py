@@ -108,7 +108,7 @@ def render(size, background, bar_box, bar_color):
 
 
 def app_icon(size):
-    # The body of a macOS icon fills about 80 % of the canvas.
+    # The rounded-square body fills about 80 % of the canvas.
     margin = size * 0.098
     radius = size * 0.18
     top = (0x24, 0x2A, 0x36)
@@ -158,13 +158,10 @@ def write_ico(path, sizes):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    # The window uses 256 px; macOS scales its icon from 1024 px.
+    # The window uses 256 px; Linux desktop entries scale from 1024 px.
     for size in (256, 1024):
         write_png(f"{OUT}/icon-{size}.png", size, size, app_icon(size))
     write_ico(f"{OUT}/icon.ico", (16, 32, 48, 64, 256))
-    # macOS draws menu bar icons 18 pt tall; 54 px covers 3x screens.
-    write_png(f"{OUT}/tray-black.png", 54, 54, tray_icon(54, (0, 0, 0)))
-    write_png(f"{OUT}/tray-white.png", 54, 54, tray_icon(54, (1, 1, 1)))
     write_png(f"{OUT}/tray-color.png", 64, 64, tray_icon(64, None))
 
 

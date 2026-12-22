@@ -1,6 +1,6 @@
 //! VST2, for the plug-ins that never moved to VST3. A plug-in is a plain
-//! library (`.dll`) on Windows and a `.vst` bundle on macOS; the files of a
-//! folder are tried one by one, and those without the entry point skipped.
+//! library (`.dll` on Windows, `.so` on Linux); the files of a folder are
+//! tried one by one, and those without the entry point skipped.
 //!
 //! Steinberg no longer licenses the VST2 SDK; this host declares the few
 //! structures it needs itself.

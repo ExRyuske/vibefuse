@@ -6,11 +6,7 @@ pub mod protocol;
 pub mod sls;
 pub mod worker;
 
-#[cfg(target_os = "macos")]
-pub mod coreaudio;
-#[cfg(target_os = "macos")]
-pub use coreaudio::hal_mixer;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod libusb;
 #[cfg(target_os = "linux")]
 pub mod linux_audio;
@@ -79,22 +75,6 @@ pub struct Asio {
     pub safe_mode: bool,
 }
 
-/// A software mixer beside the device: the virtual devices this app sets up
-/// on macOS. It takes the properties of the Windows driver's mixer ([`sls`]),
-/// so everything above works the same on both systems.
-#[cfg(target_os = "macos")]
-pub trait SoftMixer: Send {
-    fn set(&mut self, property: &[u8]) -> Result<()>;
-    /// Fills in a meter query.
-    fn get(&mut self, property: &mut [u8]) -> Result<()>;
-}
-
-/// The software mixer of this system, when its virtual devices are set up.
-#[cfg(target_os = "macos")]
-pub fn soft_mixer() -> Option<Box<dyn SoftMixer>> {
-    hal_mixer::find().map(|mixer| Box::new(mixer) as Box<dyn SoftMixer>)
-}
-
 /// Raw access to the control interface: class requests to interface 0.
 pub trait Link {
     fn get(&self, request: u8, value: u16, buf: &mut [u8]) -> Result<usize>;
@@ -151,8 +131,7 @@ pub enum Found {
     #[cfg_attr(windows, allow(dead_code))]
     Storage,
     Audio(Box<dyn Device>),
-    /// Something on this system prevents access, e.g. a missing driver.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    /// Something on this system prevents access, e.g. a missing driver or udev rule.
     Unavailable(String),
 }
 
@@ -169,23 +148,15 @@ pub fn system_bus() -> Box<dyn Bus> {
     {
         Box::new(thesycon::ThesyconBus::new())
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     {
         Box::new(libusb::LibusbBus::new())
     }
 }
 
-/// What to tell when the device thread does not report at all: on macOS it
-/// waits for the audio server, on Windows for the driver.
+/// What to tell when the device thread does not report at all.
 pub fn unresponsive() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        crate::virtual_devices::unresponsive()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        crate::tr!("MiniFuse 1 is not responding. Reconnect it if this lasts.")
-    }
+    crate::tr!("MiniFuse 1 is not responding. Reconnect it if this lasts.")
 }
 
 /// Pause between consecutive writes, as the official app does.

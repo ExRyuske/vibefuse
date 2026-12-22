@@ -1,9 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-// The device transports, the virtual devices and the plug-in windows exist
-// for these three systems only.
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-compile_error!("VibeFuse runs on macOS, Linux and Windows");
+// The device transports and the plug-in windows exist for these two systems only.
+#[cfg(not(any(target_os = "linux", windows)))]
+compile_error!("VibeFuse runs on Linux and Windows");
 
 mod desktop;
 mod device;
@@ -13,7 +12,6 @@ mod i18n;
 mod settings;
 mod ui;
 mod update;
-mod virtual_devices;
 
 use std::process::ExitCode;
 
@@ -45,7 +43,7 @@ fn main() -> ExitCode {
             let windows = match args.get(1).map(String::as_str) {
                 None => cfg!(windows),
                 Some("windows") => true,
-                Some("mac" | "macos" | "linux") => false,
+                Some("linux") => false,
                 Some(other) => return usage_error(other),
             };
             ui::run(ui::Start::Demo { windows }).map_err(|e| e.to_string())
@@ -160,21 +158,6 @@ fn dump() -> Result<(), String> {
         }
     } else if cfg!(windows) {
         println!("mixer:    none in this driver (update the MiniFuse Audio Driver)");
-    } else if cfg!(target_os = "macos") {
-        println!("virtual outputs: {:?}", virtual_devices::state());
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(plugin) = device::coreaudio::plugin(device::hal_mixer::BUNDLE_ID) {
-        match device::hal_mixer::status(plugin) {
-            Ok(status) => println!(
-                "plug-in:  version {}, devices in use: {}, bridge {}, {} Hz",
-                status.version,
-                status.running,
-                if status.bridge { "running" } else { "stopped" },
-                status.rate
-            ),
-            Err(error) => println!("plug-in:  not responding: {error}"),
-        }
     }
     if let Some(asio) = device.asio() {
         println!(

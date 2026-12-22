@@ -227,24 +227,12 @@ pub struct RawPlugin {
 unsafe impl Send for RawPlugin {}
 unsafe impl Sync for RawPlugin {}
 
-/// The binary of a plug-in: on macOS inside its `.vst` bundle.
+/// The binary of a plug-in: a plain shared library (`.dll` or `.so`).
 fn binary(path: &Path) -> Result<PathBuf> {
     if path.is_file() {
         return Ok(path.to_path_buf());
     }
-    let dir = path.join("Contents").join("MacOS");
-    if let Some(stem) = path.file_stem() {
-        let named = dir.join(stem);
-        if named.is_file() {
-            return Ok(named);
-        }
-    }
-    std::fs::read_dir(&dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("no binary in {}", dir.display()))
+    Err(format!("{}: not a VST2 library", path.display()))
 }
 
 impl RawPlugin {
@@ -253,12 +241,10 @@ impl RawPlugin {
         // SAFETY: loading foreign code is what hosting plug-ins is.
         let library = unsafe { libloading::Library::new(&binary) }
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: the entry point's signature is VST2's; `main_macho` is the
-        // old name on macOS, `main` the oldest.
+        // SAFETY: the entry point's signature is VST2's; `main` is the oldest name.
         let effect = unsafe {
             let entry = library
                 .get::<EntryProc>(b"VSTPluginMain\0")
-                .or_else(|_| library.get::<EntryProc>(b"main_macho\0"))
                 .or_else(|_| library.get::<EntryProc>(b"main\0"))
                 .map_err(|_| format!("{}: not a VST2 plug-in", path.display()))?;
             entry(host_callback)
@@ -381,7 +367,7 @@ impl RawPlugin {
         Some(((right - left).max(1), (bottom - top).max(1)))
     }
 
-    /// Opens the editor in `parent` (an `NSView` on macOS, an `HWND` on
+    /// Opens the editor in `parent` (an X11 `Window` on Linux, an `HWND` on
     /// Windows).
     ///
     /// # Safety
