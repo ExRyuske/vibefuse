@@ -10,8 +10,10 @@ pub mod worker;
 pub mod coreaudio;
 #[cfg(target_os = "macos")]
 pub use coreaudio::hal_mixer;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod libusb;
+#[cfg(target_os = "linux")]
+pub mod linux_audio;
 #[cfg(windows)]
 mod thesycon;
 
@@ -150,7 +152,7 @@ pub enum Found {
     Storage,
     Audio(Box<dyn Device>),
     /// Something on this system prevents access, e.g. a missing driver.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Unavailable(String),
 }
 
@@ -167,7 +169,7 @@ pub fn system_bus() -> Box<dyn Bus> {
     {
         Box::new(thesycon::ThesyconBus::new())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         Box::new(libusb::LibusbBus::new())
     }
@@ -180,7 +182,7 @@ pub fn unresponsive() -> String {
     {
         crate::virtual_devices::unresponsive()
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         crate::tr!("MiniFuse 1 is not responding. Reconnect it if this lasts.")
     }

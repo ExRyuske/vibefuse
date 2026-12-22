@@ -106,6 +106,9 @@ jobs:
           - os: windows-latest
             package: sh scripts/package.sh
             targets: ""
+          - os: ubuntu-latest
+            package: sh scripts/package.sh linux
+            targets: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -124,6 +127,7 @@ jobs:
           path: |
             target/dist/VibeFuse-*.dmg
             target/dist/VibeFuse-*.exe
+            target/dist/VibeFuse-*.tar.gz
             target/dist/THIRD-PARTY-NOTICES.txt
           if-no-files-found: error
 

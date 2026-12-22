@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 
-TARGETS = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+TARGETS = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 OUT = sys.argv[1] if len(sys.argv) > 1 else "THIRD-PARTY-NOTICES.txt"
 LICENSE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)", re.IGNORECASE)
 # Code compiled from sources bundled inside a crate, under its own license.

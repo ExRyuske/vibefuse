@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VibeFuse
+Comment=Control panel for the Arturia MiniFuse 1
+Comment[ru]=Панель управления для Arturia MiniFuse 1
+Exec=vibefuse
+Icon=cc.yeru.vibefuse
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+StartupWMClass=cc.yeru.vibefuse

@@ -1,11 +1,14 @@
-//! libusb transport for macOS, which lets user space send class requests to
-//! an interface the system audio driver owns, so the device stays live.
+//! libusb transport for macOS and Linux, which lets user space send class
+//! requests to an interface the system audio driver owns, so the device stays
+//! live.
 
 use std::time::Duration;
 
 use rusb::UsbContext;
 
-use super::{Bus, Device, DeviceInfo, Error, Found, Link, Result, SampleRate, SoftMixer, protocol};
+#[cfg(target_os = "macos")]
+use super::SoftMixer;
+use super::{Bus, Device, DeviceInfo, Error, Found, Link, Result, SampleRate, protocol};
 
 const TIMEOUT: Duration = Duration::from_millis(1000);
 
@@ -69,7 +72,16 @@ impl LibusbBus {
 impl Bus for LibusbBus {
     fn scan(&mut self) -> Result<Found> {
         if let Some(device) = self.devices(protocol::PRODUCT_ID)?.into_iter().next() {
-            return LibusbDevice::open(&device).map(|device| Found::Audio(Box::new(device)));
+            return match LibusbDevice::open(&device) {
+                Ok(device) => Ok(Found::Audio(Box::new(device))),
+                #[cfg(target_os = "linux")]
+                Err(_) if matches!(device.open(), Err(rusb::Error::Access)) => {
+                    Ok(Found::Unavailable(crate::tr!(
+                        "No access to the USB device. Install the udev rule and reconnect your MiniFuse 1."
+                    )))
+                }
+                Err(error) => Err(error),
+            };
         }
         if !self.devices(protocol::PRODUCT_ID_MSD)?.is_empty() {
             return Ok(Found::Storage);
@@ -103,6 +115,7 @@ pub struct LibusbDevice {
     handle: rusb::DeviceHandle<rusb::Context>,
     info: DeviceInfo,
     /// This app's virtual devices, when they are set up.
+    #[cfg(target_os = "macos")]
     mixer: Option<Box<dyn SoftMixer>>,
 }
 
@@ -127,6 +140,7 @@ impl LibusbDevice {
         Ok(Self {
             handle,
             info,
+            #[cfg(target_os = "macos")]
             mixer: super::soft_mixer(),
         })
     }
@@ -154,10 +168,12 @@ impl Device for LibusbDevice {
         f(&self.handle)
     }
 
+    #[cfg(target_os = "macos")]
     fn has_mixer(&self) -> bool {
         self.mixer.is_some()
     }
 
+    #[cfg(target_os = "macos")]
     fn mixer_set(&mut self, property: &[u8]) -> Result<()> {
         match &mut self.mixer {
             Some(mixer) => mixer.set(property),
@@ -165,6 +181,7 @@ impl Device for LibusbDevice {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn mixer_get(&mut self, property: &mut [u8]) -> Result<()> {
         match &mut self.mixer {
             Some(mixer) => mixer.get(property),
@@ -173,10 +190,24 @@ impl Device for LibusbDevice {
     }
 
     fn sample_rate(&mut self) -> Option<SampleRate> {
-        super::coreaudio::sample_rate(&self.info.serial)
+        #[cfg(target_os = "macos")]
+        {
+            super::coreaudio::sample_rate(&self.info.serial)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            super::linux_audio::sample_rate(&self.info.serial)
+        }
     }
 
     fn set_sample_rate(&mut self, rate: u32) -> Result<()> {
-        super::coreaudio::set_sample_rate(&self.info.serial, rate).map_err(Error::new)
+        #[cfg(target_os = "macos")]
+        {
+            super::coreaudio::set_sample_rate(&self.info.serial, rate).map_err(Error::new)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            super::linux_audio::set_sample_rate(rate).map_err(Error::new)
+        }
     }
 }

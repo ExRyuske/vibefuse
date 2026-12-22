@@ -150,7 +150,7 @@ pub fn process_with(
 }
 
 /// [`process_with`] in place.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn process(samples: &mut [f32], rate: f64) -> bool {
     let Some(mut rack) = try_rack(rate) else {
         return false;

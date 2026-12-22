@@ -65,6 +65,7 @@ impl Format {
         match self {
             Format::Vst3 => &["vst3"],
             Format::Vst2 if cfg!(windows) => &["dll"],
+            Format::Vst2 if cfg!(target_os = "linux") => &["so"],
             Format::Vst2 => &["vst"],
             Format::Ladspa if cfg!(windows) => &["dll"],
             Format::Ladspa => &["so", "dylib"],

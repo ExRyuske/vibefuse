@@ -12,6 +12,11 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::{outputs, refresh, set, status, tick};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{outputs, refresh, set, status, tick};
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

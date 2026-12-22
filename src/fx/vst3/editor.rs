@@ -5,10 +5,21 @@
 #![allow(non_snake_case)]
 
 use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use vst3::Steinberg::Linux::{
+    FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait, ITimerHandler,
+    ITimerHandlerTrait, TimerInterval,
+};
 use vst3::Steinberg::Vst::IEditControllerTrait;
+#[cfg(target_os = "linux")]
+use vst3::Steinberg::kInvalidArgument;
 use vst3::Steinberg::{
     IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, ViewRect, kResultOk,
 };
@@ -43,10 +54,143 @@ struct HostFrame {
     window: *mut c_void,
     /// The size the view knows of; a different one means the user resized.
     size: Cell<(i32, i32)>,
+    #[cfg(target_os = "linux")]
+    fds: RefCell<Vec<(FileDescriptor, ComPtr<IEventHandler>)>>,
+    #[cfg(target_os = "linux")]
+    timers: RefCell<Vec<TimerEntry>>,
 }
 
+#[cfg(target_os = "linux")]
+struct TimerEntry {
+    handler: ComPtr<ITimerHandler>,
+    interval: Duration,
+    next: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl HostFrame {
+    fn pump_run_loop(&self) {
+        let fds: Vec<(FileDescriptor, ComPtr<IEventHandler>)> = self.fds.borrow().clone();
+        if !fds.is_empty() {
+            #[repr(C)]
+            struct PollFd {
+                fd: std::ffi::c_int,
+                events: std::ffi::c_short,
+                revents: std::ffi::c_short,
+            }
+            const POLLIN: std::ffi::c_short = 0x0001;
+            const POLLERR: std::ffi::c_short = 0x0008;
+            const POLLHUP: std::ffi::c_short = 0x0010;
+            unsafe extern "C" {
+                fn poll(
+                    fds: *mut PollFd,
+                    nfds: std::ffi::c_ulong,
+                    timeout: std::ffi::c_int,
+                ) -> std::ffi::c_int;
+            }
+            let mut pollfds: Vec<PollFd> = fds
+                .iter()
+                .map(|(fd, _)| PollFd {
+                    fd: *fd,
+                    events: POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            // SAFETY: valid slice pointer with matching length and non-blocking timeout 0.
+            let ready =
+                unsafe { poll(pollfds.as_mut_ptr(), pollfds.len() as std::ffi::c_ulong, 0) };
+            if ready > 0 {
+                for (pfd, (fd, handler)) in pollfds.iter().zip(&fds) {
+                    if pfd.revents & (POLLIN | POLLERR | POLLHUP) != 0 {
+                        // SAFETY: borrow on `self.fds` is already released.
+                        unsafe { handler.onFDIsSet(*fd) };
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for entry in self.timers.borrow_mut().iter_mut() {
+            if now >= entry.next {
+                entry.next = now + entry.interval;
+                due.push(entry.handler.clone());
+            }
+        }
+        for handler in due {
+            // SAFETY: borrow on `self.timers` is already released.
+            unsafe { handler.onTimer() };
+        }
+    }
+
+    fn clear_run_loop(&self) {
+        self.fds.borrow_mut().clear();
+        self.timers.borrow_mut().clear();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl Class for HostFrame {
     type Interfaces = (IPlugFrame,);
+}
+
+#[cfg(target_os = "linux")]
+impl Class for HostFrame {
+    type Interfaces = (IPlugFrame, IRunLoop);
+}
+
+#[cfg(target_os = "linux")]
+impl IRunLoopTrait for HostFrame {
+    unsafe fn registerEventHandler(&self, handler: *mut IEventHandler, fd: FileDescriptor) -> i32 {
+        // SAFETY: `handler` is checked for null and lives until unregistered.
+        let Some(handler) = (unsafe { ComRef::from_raw(handler) }) else {
+            return kInvalidArgument;
+        };
+        let mut fds = self.fds.borrow_mut();
+        fds.retain(|(existing, _)| *existing != fd);
+        fds.push((fd, handler.to_com_ptr()));
+        kResultOk
+    }
+
+    unsafe fn unregisterEventHandler(&self, handler: *mut IEventHandler) -> i32 {
+        if handler.is_null() {
+            return kInvalidArgument;
+        }
+        self.fds
+            .borrow_mut()
+            .retain(|(_, existing)| existing.as_ptr() != handler);
+        kResultOk
+    }
+
+    unsafe fn registerTimer(
+        &self,
+        handler: *mut ITimerHandler,
+        milliseconds: TimerInterval,
+    ) -> i32 {
+        // SAFETY: `handler` is checked for null and lives until unregistered.
+        let Some(handler) = (unsafe { ComRef::from_raw(handler) }) else {
+            return kInvalidArgument;
+        };
+        let interval = Duration::from_millis(milliseconds.max(1));
+        let mut timers = self.timers.borrow_mut();
+        timers.retain(|entry| entry.handler.as_ptr() != handler.as_ptr());
+        timers.push(TimerEntry {
+            handler: handler.to_com_ptr(),
+            interval,
+            next: Instant::now() + interval,
+        });
+        kResultOk
+    }
+
+    unsafe fn unregisterTimer(&self, handler: *mut ITimerHandler) -> i32 {
+        if handler.is_null() {
+            return kInvalidArgument;
+        }
+        self.timers
+            .borrow_mut()
+            .retain(|entry| entry.handler.as_ptr() != handler);
+        kResultOk
+    }
 }
 
 impl IPlugFrameTrait for HostFrame {
@@ -98,6 +242,10 @@ impl PluginEditor for Vst3Editor {
         let frame = ComWrapper::new(HostFrame {
             window: window.handle(),
             size: Cell::new(window::client_size(window.handle())),
+            #[cfg(target_os = "linux")]
+            fds: RefCell::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            timers: RefCell::new(Vec::new()),
         });
         if let Some(ptr) = frame.to_com_ptr::<IPlugFrame>() {
             // SAFETY: the frame lives as long as the editor.
@@ -152,6 +300,10 @@ impl PluginEditor for Vst3Editor {
             }
         }
         self.window = None;
+        #[cfg(target_os = "linux")]
+        if let Some(frame) = &self.frame {
+            frame.clear_run_loop();
+        }
         self.frame = None;
     }
 
@@ -163,6 +315,10 @@ impl PluginEditor for Vst3Editor {
         let Some(window) = &self.window else { return };
         if window.closed_by_user() {
             return self.close();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(frame) = &self.frame {
+            frame.pump_run_loop();
         }
         self.follow_user_resize();
     }

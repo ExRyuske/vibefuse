@@ -60,7 +60,7 @@ pub fn state_in_background(done: impl Fn(State) + Send + Sync + 'static) {
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum State {
     /// This system has no use for them (Windows).
     Unsupported,
@@ -257,7 +257,7 @@ mod platform {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 mod platform {
     use super::State;
 
@@ -266,7 +266,7 @@ mod platform {
     }
 
     pub fn install() -> Result<(), String> {
-        Err("Arturia's driver has the virtual outputs".to_owned())
+        Err("virtual outputs are macOS only".to_owned())
     }
 
     pub fn remove() -> Result<(), String> {

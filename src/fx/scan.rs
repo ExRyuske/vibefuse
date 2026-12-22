@@ -45,6 +45,51 @@ pub fn default_paths(format: Format) -> Vec<PathBuf> {
     }
 }
 
+/// Where each format installs its plug-ins on Linux.
+#[cfg(target_os = "linux")]
+pub fn default_paths(format: Format) -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let env_paths = |name: &str| -> Vec<PathBuf> {
+        std::env::var_os(name)
+            .map(|value| std::env::split_paths(&value).collect())
+            .unwrap_or_default()
+    };
+    match format {
+        Format::Vst3 => {
+            let mut paths = env_paths("VST3_PATH");
+            paths.extend([
+                home.join(".vst3"),
+                PathBuf::from("/usr/lib/vst3"),
+                PathBuf::from("/usr/local/lib/vst3"),
+            ]);
+            paths
+        }
+        Format::Vst2 => {
+            let mut paths = env_paths("VST_PATH");
+            paths.extend(env_paths("LXVST_PATH"));
+            paths.extend([
+                home.join(".vst"),
+                home.join(".lxvst"),
+                PathBuf::from("/usr/lib/vst"),
+                PathBuf::from("/usr/local/lib/vst"),
+                PathBuf::from("/usr/lib/lxvst"),
+                PathBuf::from("/usr/local/lib/lxvst"),
+            ]);
+            paths
+        }
+        Format::Ladspa => {
+            let mut paths = env_paths("LADSPA_PATH");
+            paths.extend([
+                home.join(".ladspa"),
+                PathBuf::from("/usr/lib/ladspa"),
+                PathBuf::from("/usr/local/lib/ladspa"),
+            ]);
+            paths
+        }
+        Format::Au => Vec::new(),
+    }
+}
+
 /// Where each format installs its plug-ins. VST2 never had one place, so
 /// its list is longer.
 #[cfg(windows)]

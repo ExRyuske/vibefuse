@@ -35,6 +35,11 @@ objc2 = "0.6"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 slint = { version = "1.18", default-features = false, features = ["renderer-femtovg", "renderer-software", "software-renderer-systemfonts", "software-renderer-path"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+png = "0.18"
+
 [target.'cfg(not(windows))'.dependencies]
 rusb = { version = "0.9", features = ["vendored"] }
 
@@ -43,6 +48,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 
 [build-dependencies]
 slint-build = "1.18"
+fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"] }
 
 # Local release builds compile in parallel. The packages use `dist`, which
 # takes longer for a smaller and faster program.

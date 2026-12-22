@@ -1,9 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 // The device transports, the virtual devices and the plug-in windows exist
-// for these two systems only.
-#[cfg(not(any(target_os = "macos", windows)))]
-compile_error!("VibeFuse runs on macOS and Windows");
+// for these three systems only.
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+compile_error!("VibeFuse runs on macOS, Linux and Windows");
 
 mod desktop;
 mod device;
@@ -45,7 +45,7 @@ fn main() -> ExitCode {
             let windows = match args.get(1).map(String::as_str) {
                 None => cfg!(windows),
                 Some("windows") => true,
-                Some("mac" | "macos") => false,
+                Some("mac" | "macos" | "linux") => false,
                 Some(other) => return usage_error(other),
             };
             ui::run(ui::Start::Demo { windows }).map_err(|e| e.to_string())
@@ -160,7 +160,7 @@ fn dump() -> Result<(), String> {
         }
     } else if cfg!(windows) {
         println!("mixer:    none in this driver (update the MiniFuse Audio Driver)");
-    } else {
+    } else if cfg!(target_os = "macos") {
         println!("virtual outputs: {:?}", virtual_devices::state());
     }
     #[cfg(target_os = "macos")]

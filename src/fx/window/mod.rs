@@ -12,6 +12,11 @@ mod cocoa;
 #[cfg(target_os = "macos")]
 pub use cocoa::{PluginWindow, Size, client_size, resize_handle};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{PluginWindow, client_size, resize_handle};
+
 #[cfg(windows)]
 mod win32;
 #[cfg(windows)]
@@ -20,5 +25,7 @@ pub use win32::{PluginWindow, client_size, resize_handle};
 /// The window type as VST3 names it, NUL-terminated.
 #[cfg(target_os = "macos")]
 pub const PLATFORM_TYPE: &[u8] = b"NSView\0";
+#[cfg(target_os = "linux")]
+pub const PLATFORM_TYPE: &[u8] = b"X11EmbedWindowID\0";
 #[cfg(windows)]
 pub const PLATFORM_TYPE: &[u8] = b"HWND\0";

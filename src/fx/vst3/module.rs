@@ -1,12 +1,12 @@
 //! Loading a VST3 module and getting its factory. A module is a bundle,
-//! `Name.vst3`, with the binary in `Contents/MacOS` or
-//! `Contents/x86_64-win`; old Windows plug-ins are a single file.
+//! `Name.vst3`, with the binary in `Contents/MacOS`, `Contents/x86_64-linux`,
+//! or `Contents/x86_64-win`; old Windows plug-ins are a single file.
 //!
 //! A module, once loaded, stays loaded. Plug-ins leave work behind on
 //! system queues (license and update checks) that calls into them after
 //! their instance is gone; with the module shut down that crashes the app.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -63,6 +63,19 @@ impl Module {
         let bundle = mac::Bundle::open(path);
         // SAFETY: the entry points' signatures are VST3's; the entry is
         // optional and must come before the factory.
+        #[cfg(target_os = "linux")]
+        let library = unsafe {
+            let raw = libloading::os::unix::Library::from(library).into_raw();
+            let library: libloading::Library = libloading::os::unix::Library::from_raw(raw).into();
+            if let Ok(entry) =
+                library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0")
+                && !entry(raw)
+            {
+                return Err(fail("the module did not start"));
+            }
+            library
+        };
+        #[cfg(any(target_os = "macos", windows))]
         unsafe {
             #[cfg(target_os = "macos")]
             if let Ok(entry) =
@@ -80,6 +93,8 @@ impl Module {
         }
         let exit_name: &[u8] = if cfg!(target_os = "macos") {
             b"bundleExit\0"
+        } else if cfg!(target_os = "linux") {
+            b"ModuleExit\0"
         } else {
             b"ExitDll\0"
         };
@@ -133,6 +148,12 @@ fn binary(path: &Path) -> Result<PathBuf> {
     let (dir, extension) = (path.join("Contents").join("x86_64-win"), Some("vst3"));
     #[cfg(all(windows, target_arch = "aarch64"))]
     let (dir, extension) = (path.join("Contents").join("arm64-win"), Some("vst3"));
+    #[cfg(target_os = "linux")]
+    let (dir, extension) = (
+        path.join("Contents")
+            .join(format!("{}-linux", std::env::consts::ARCH)),
+        Some("so"),
+    );
     let stem = path.file_stem().unwrap_or_default();
     let mut named = dir.join(stem);
     if let Some(extension) = extension {

@@ -7,6 +7,8 @@
 #   Windows  VibeFuse-<version>-windows-x64.exe, the program itself, and
 #            THIRD-PARTY-NOTICES.txt beside it; in Git Bash. Elsewhere
 #            `sh scripts/package.sh windows` cross-builds with mingw-w64.
+#   Linux    VibeFuse-<version>-linux-<arch>.tar.gz with desktop entry, icon,
+#            udev rule, install script and THIRD-PARTY-NOTICES.txt.
 # The packages carry THIRD-PARTY-NOTICES.txt, which takes Python 3.
 set -eu
 
@@ -155,11 +157,36 @@ windows() {
 	echo "$exe"
 }
 
+linux() {
+	cargo build --profile dist --locked
+	case "$(uname -m)" in
+	x86_64) arch=x64 ;;
+	aarch64 | arm64) arch=arm64 ;;
+	*) arch=$(uname -m) ;;
+	esac
+	staging=$out/VibeFuse-$version-linux-$arch
+	archive=$staging.tar.gz
+	rm -rf "$staging" "$archive"
+	mkdir -p "$staging"
+	cp target/dist/vibefuse "$staging/vibefuse"
+	cp packaging/linux/cc.yeru.vibefuse.desktop "$staging/"
+	cp packaging/linux/99-vibefuse.rules "$staging/"
+	cp packaging/linux/install.sh "$staging/"
+	chmod +x "$staging/install.sh"
+	cp assets/icon-1024.png "$staging/cc.yeru.vibefuse.png"
+	cp LICENSE "$staging/"
+	notices "$staging"
+	tar -czf "$archive" -C "$out" "$(basename "$staging")"
+	rm -rf "$staging"
+	echo "$archive"
+}
+
 case "${1:-$(uname -s)}" in
 Darwin | macos) macos ;;
+Linux | linux) linux ;;
 MINGW* | MSYS* | CYGWIN* | windows) windows ;;
 *)
-	echo "usage: sh scripts/package.sh [macos | windows]" >&2
+	echo "usage: sh scripts/package.sh [macos | linux | windows]" >&2
 	exit 2
 	;;
 esac

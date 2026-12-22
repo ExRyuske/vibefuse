@@ -446,3 +446,18 @@ msgstr "Доступна версия {}."
 
 msgid "VibeFuse {} is available. See Settings."
 msgstr "Доступен VibeFuse {}. Подробности в настройках."
+
+msgid "No access to the USB device. Install the udev rule and reconnect your MiniFuse 1."
+msgstr "Нет доступа к USB-устройству. Установите правило udev и переподключите MiniFuse 1."
+
+msgid "Choose where the effects play: the MiniFuse to hear yourself, or another audio output."
+msgstr "Выберите, куда выводить эффекты: MiniFuse, чтобы слышать себя, или другой аудиовыход."
+
+msgid "Input 1 plays on the chosen output with these effects."
+msgstr "Вход 1 с этими эффектами звучит на выбранном выходе."
+
+msgid "PipeWire / PulseAudio is not available"
+msgstr "PipeWire / PulseAudio недоступен"
+
+msgid "Could not load libpulse-simple.so.0"
+msgstr "Не удалось загрузить libpulse-simple.so.0"

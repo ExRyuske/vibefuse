@@ -200,19 +200,21 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
 struct TrayHandle {
     #[cfg(windows)]
     inner: Rc<crate::desktop::tray::WindowsTray>,
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    inner: Rc<crate::desktop::tray::LinuxTray>,
+    #[cfg(target_os = "macos")]
     inner: Tray,
 }
 
 impl Clone for TrayHandle {
     fn clone(&self) -> Self {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             Self {
                 inner: Rc::clone(&self.inner),
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
             Self {
                 inner: self.inner.clone_strong(),
@@ -231,10 +233,18 @@ impl TrayHandle {
                 inner: Rc::new(tray),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let tray = crate::desktop::tray::LinuxTray::new(on_open, on_hide, on_quit)
+                .map_err(slint::PlatformError::Other)?;
+            Ok(Self {
+                inner: Rc::new(tray),
+            })
+        }
+        #[cfg(target_os = "macos")]
         {
             let tray = Tray::new()?;
-            tray.set_monochrome(cfg!(target_os = "macos"));
+            tray.set_monochrome(true);
             tray.on_open_window(on_open);
             tray.on_hide_window(on_hide);
             tray.on_quit(on_quit);
@@ -244,6 +254,11 @@ impl TrayHandle {
 
     fn set_window_open(&self, open: bool) {
         self.inner.set_window_open(open);
+    }
+
+    fn refresh(&self) {
+        #[cfg(target_os = "linux")]
+        self.inner.refresh();
     }
 
     #[cfg(windows)]
@@ -278,7 +293,10 @@ fn select_backend(hidden: bool) -> Result<(), slint::PlatformError> {
 
 #[cfg(not(target_os = "macos"))]
 fn select_backend(_hidden: bool) -> Result<(), slint::PlatformError> {
-    slint::BackendSelector::new().select()
+    slint::BackendSelector::new().select()?;
+    #[cfg(target_os = "linux")]
+    let _ = slint::set_xdg_app_id("cc.yeru.vibefuse");
+    Ok(())
 }
 
 /// Opens the window, or brings it to the front.
@@ -367,7 +385,12 @@ fn raise_winit_window(window: &slint::winit_030::winit::window::Window) {
         crate::desktop::dock::show_in_dock(true);
         window.focus_window();
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        window.focus_window();
+        crate::desktop::window::bring_to_front();
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         window.focus_window();
     }
@@ -1477,6 +1500,9 @@ impl Controller {
             self.schedule_save();
         }
         i18n::set(language);
+        if let Some(tray) = &self.tray {
+            tray.refresh();
+        }
         // Texts made here are made again in the new language.
         self.rates.clear();
         self.push();
@@ -2000,22 +2026,30 @@ impl Controller {
                 return problem.clone();
             }
         }
-        match (
-            cfg!(target_os = "macos"),
-            self.settings.effects.output.is_some(),
-        ) {
-            (true, false) => tr!(
-                "Choose where the effects play: the MiniFuse to hear yourself, or a VibeFuse device to have them in the mixer."
-            ),
-            (true, true) => tr!(
-                "Input 1 plays on the chosen output with these effects. A VibeFuse device brings it into the mixer as a strip of its own."
-            ),
-            (false, false) => {
-                tr!("Choose where the effects play. Out 3/4 come back in the mixer as Virtual 3/4.")
+        if cfg!(target_os = "macos") {
+            if self.settings.effects.output.is_some() {
+                tr!(
+                    "Input 1 plays on the chosen output with these effects. A VibeFuse device brings it into the mixer as a strip of its own."
+                )
+            } else {
+                tr!(
+                    "Choose where the effects play: the MiniFuse to hear yourself, or a VibeFuse device to have them in the mixer."
+                )
             }
-            (false, true) => tr!(
+        } else if cfg!(target_os = "linux") {
+            if self.settings.effects.output.is_some() {
+                tr!("Input 1 plays on the chosen output with these effects.")
+            } else {
+                tr!(
+                    "Choose where the effects play: the MiniFuse to hear yourself, or another audio output."
+                )
+            }
+        } else if self.settings.effects.output.is_some() {
+            tr!(
                 "While the effects are on, VibeFuse holds the ASIO driver: other programs cannot use it. Out 3/4 come back in the mixer as Virtual 3/4."
-            ),
+            )
+        } else {
+            tr!("Choose where the effects play. Out 3/4 come back in the mixer as Virtual 3/4.")
         }
     }
 

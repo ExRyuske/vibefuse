@@ -4817,9 +4817,12 @@ name = "vibefuse"
 version = "1.0.7"
 dependencies = [
  "dirs",
+ "fontique",
  "i-slint-backend-testing",
+ "ksni",
  "libloading 0.9.1",
  "objc2 0.6.5",
+ "png",
  "rfd",
  "rtrb",
  "rusb",

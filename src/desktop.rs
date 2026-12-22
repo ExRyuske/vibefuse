@@ -351,6 +351,90 @@ pub mod autostart {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    mod platform {
+        use super::*;
+
+        fn desktop_file() -> Option<PathBuf> {
+            Some(
+                dirs::config_dir()?
+                    .join("autostart")
+                    .join("vibefuse.desktop"),
+            )
+        }
+
+        pub(super) fn escape_exec(path: &str) -> String {
+            let mut out = String::with_capacity(path.len());
+            for ch in path.chars() {
+                if matches!(ch, '\\' | '"' | '`' | '$') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out
+        }
+
+        pub(super) fn desktop_entry(exe: &std::path::Path) -> String {
+            let escaped = escape_exec(&exe.to_string_lossy());
+            format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=VibeFuse\n\
+                 Comment=Control panel for the Arturia MiniFuse 1\n\
+                 Exec=\"{escaped}\" {BACKGROUND}\n\
+                 Icon=cc.yeru.vibefuse\n\
+                 Terminal=false\n\
+                 Categories=AudioVideo;Audio;Mixer;\n\
+                 StartupWMClass=cc.yeru.vibefuse\n\
+                 X-GNOME-Autostart-enabled=true\n"
+            )
+        }
+
+        pub(super) fn is_hidden(text: &str) -> bool {
+            text.lines().any(|line| line.trim() == "Hidden=true")
+        }
+
+        pub fn is_enabled() -> bool {
+            let Some(path) = desktop_file() else {
+                return false;
+            };
+            std::fs::read_to_string(path).is_ok_and(|text| !is_hidden(&text))
+        }
+
+        pub fn enable() -> Result<(), String> {
+            let path = desktop_file().ok_or("no config folder")?;
+            let exe = executable()?;
+            write(&path, &desktop_entry(&exe))
+        }
+
+        pub fn disable() -> Result<(), String> {
+            remove(desktop_file())
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use std::path::Path;
+
+            #[test]
+            fn desktop_entry_escapes_exec_and_flags_background() {
+                let entry = desktop_entry(Path::new("/opt/My Apps/vibe\"$`\\fuse"));
+                assert!(
+                    entry.contains("Exec=\"/opt/My Apps/vibe\\\"\\$\\`\\\\fuse\" --background")
+                );
+                assert!(entry.contains("StartupWMClass=cc.yeru.vibefuse"));
+                assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+            }
+
+            #[test]
+            fn hidden_entry_counts_as_disabled() {
+                assert!(!is_hidden("[Desktop Entry]\nName=VibeFuse\n"));
+                assert!(is_hidden("[Desktop Entry]\nHidden=true\n"));
+                assert!(is_hidden("[Desktop Entry]\n  Hidden=true  \n"));
+            }
+        }
+    }
+
     pub use platform::{disable, enable, is_enabled};
 }
 
@@ -1003,6 +1087,217 @@ pub mod tray {
             MENU_HIDE => (inner.on_hide)(),
             MENU_QUIT => (inner.on_quit)(),
             _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod window {
+    //! Raising the VibeFuse window on Linux compositors that expose an IPC
+    //! focus command (Hyprland).
+
+    use std::process::{Command, Stdio};
+
+    /// Asks Hyprland to focus this process's window when running under Hyprland.
+    /// Supports both Hyprland 0.57+ Lua IPC (`hyprctl eval`) and older classic
+    /// `hyprctl dispatch focuswindow`.
+    pub fn bring_to_front() {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return;
+        }
+        let pid = std::process::id();
+        let _ = std::thread::Builder::new()
+            .name("vibefuse-focus".into())
+            .spawn(move || {
+                let lua = format!("hl.dispatch(hl.dsp.focus({{ window = \"pid:{pid}\" }}))");
+                let ok = Command::new("hyprctl")
+                    .args(["eval", &lua])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    let target = format!("pid:{pid}");
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "focuswindow", &target])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod tray {
+    //! Native Linux StatusNotifierItem tray via `ksni` with
+    //! `assume_sni_available(true)` so autostart works even when VibeFuse
+    //! launches before the panel / watcher (e.g. `noctalia`, Waybar) is ready.
+
+    use std::cell::RefCell;
+    use std::io::Cursor;
+
+    use ksni::blocking::{Handle, TrayMethods};
+
+    use crate::tr;
+
+    const TRAY_PNG: &[u8] = include_bytes!("../assets/tray-color.png");
+
+    pub(crate) fn decode_tray_icon() -> Result<ksni::Icon, String> {
+        let mut decoder = png::Decoder::new(Cursor::new(TRAY_PNG));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = decoder.read_info().map_err(|e| format!("tray png: {e}"))?;
+        let mut buf = vec![
+            0u8;
+            reader
+                .output_buffer_size()
+                .ok_or("tray png buffer too large")?
+        ];
+        let info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| format!("tray png frame: {e}"))?;
+        let mut data = buf[..info.buffer_size()].to_vec();
+        if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+            return Err(format!(
+                "unexpected tray png format: {:?} {:?}",
+                info.color_type, info.bit_depth
+            ));
+        }
+        for pixel in data.as_chunks_mut::<4>().0 {
+            // RGBA -> ARGB (network byte order as required by SNI IconPixmap).
+            pixel.rotate_right(1);
+        }
+        Ok(ksni::Icon {
+            width: info.width as i32,
+            height: info.height as i32,
+            data,
+        })
+    }
+
+    struct TrayService {
+        icon: ksni::Icon,
+        window_open: bool,
+        on_open: fn(),
+        on_hide: fn(),
+        on_quit: fn(),
+    }
+
+    impl ksni::Tray for TrayService {
+        fn id(&self) -> String {
+            "vibefuse".into()
+        }
+
+        fn category(&self) -> ksni::Category {
+            ksni::Category::Hardware
+        }
+
+        fn title(&self) -> String {
+            "VibeFuse".into()
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                title: "VibeFuse".into(),
+                ..Default::default()
+            }
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            vec![self.icon.clone()]
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            let on_open = self.on_open;
+            let _ = slint::invoke_from_event_loop(on_open);
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            let (toggle_label, toggle_cb) = if self.window_open {
+                (tr!("Hide VibeFuse"), self.on_hide)
+            } else {
+                (tr!("Show VibeFuse"), self.on_open)
+            };
+            let on_quit = self.on_quit;
+            vec![
+                ksni::menu::StandardItem {
+                    label: toggle_label,
+                    activate: Box::new(move |_tray: &mut Self| {
+                        let _ = slint::invoke_from_event_loop(toggle_cb);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                ksni::MenuItem::Separator,
+                ksni::menu::StandardItem {
+                    label: tr!("Quit"),
+                    activate: Box::new(move |_tray: &mut Self| {
+                        let _ = slint::invoke_from_event_loop(on_quit);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+
+    pub struct LinuxTray {
+        handle: RefCell<Option<Handle<TrayService>>>,
+    }
+
+    impl LinuxTray {
+        pub fn new(on_open: fn(), on_hide: fn(), on_quit: fn()) -> Result<Self, String> {
+            let icon = decode_tray_icon()?;
+            let service = TrayService {
+                icon,
+                window_open: false,
+                on_open,
+                on_hide,
+                on_quit,
+            };
+            let handle = match service.assume_sni_available(true).spawn() {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    eprintln!("tray unavailable: {error}");
+                    None
+                }
+            };
+            Ok(Self {
+                handle: RefCell::new(handle),
+            })
+        }
+
+        pub fn set_window_open(&self, open: bool) {
+            if let Some(handle) = self.handle.borrow().as_ref() {
+                handle.update(move |tray| tray.window_open = open);
+            }
+        }
+
+        pub fn refresh(&self) {
+            if let Some(handle) = self.handle.borrow().as_ref() {
+                handle.update(|_| {});
+            }
+        }
+    }
+
+    impl Drop for LinuxTray {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.borrow_mut().take() {
+                handle.shutdown();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn embedded_tray_icon_decodes_to_argb() {
+            let icon = decode_tray_icon().expect("tray PNG must decode");
+            assert!(icon.width > 0 && icon.height > 0);
+            assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
         }
     }
 }
