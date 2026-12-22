@@ -8,7 +8,7 @@
 use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusb::UsbContext;
 
@@ -203,6 +203,7 @@ pub struct KernelUsbDevice {
     link: KernelUsbLink,
     info: DeviceInfo,
     mixer: Option<PipeWireMixer>,
+    last_mixer_probe: Instant,
 }
 
 impl Device for KernelUsbDevice {
@@ -216,6 +217,17 @@ impl Device for KernelUsbDevice {
 
     fn is_attached(&mut self) -> bool {
         self.path.exists()
+    }
+
+    fn needs_reconnect(&mut self) -> bool {
+        if let Some(mixer) = &self.mixer {
+            return !mixer.is_healthy();
+        }
+        if self.last_mixer_probe.elapsed() >= Duration::from_secs(2) {
+            self.last_mixer_probe = Instant::now();
+            return super::linux_mixer::hardware_endpoints_ready(&self.info.serial);
+        }
+        false
     }
 
     fn session(&mut self, f: &mut dyn FnMut(&dyn Link) -> Result<()>) -> Result<()> {
@@ -314,6 +326,7 @@ impl Bus for LibusbBus {
                         link,
                         info,
                         mixer,
+                        last_mixer_probe: Instant::now(),
                     })));
                 }
                 Err(err) if matches!(err.raw_os_error(), Some(EACCES | EPERM)) => {
@@ -397,6 +410,7 @@ pub struct LibusbDevice {
     handle: rusb::DeviceHandle<rusb::Context>,
     info: DeviceInfo,
     mixer: Option<PipeWireMixer>,
+    last_mixer_probe: Instant,
 }
 
 impl LibusbDevice {
@@ -421,6 +435,7 @@ impl LibusbDevice {
             handle,
             info,
             mixer: None,
+            last_mixer_probe: Instant::now(),
         })
     }
 }
@@ -441,6 +456,17 @@ impl Device for LibusbDevice {
                 .iter()
                 .any(|d| d.bus_number() == ours.bus_number() && d.address() == ours.address())
         })
+    }
+
+    fn needs_reconnect(&mut self) -> bool {
+        if let Some(mixer) = &self.mixer {
+            return !mixer.is_healthy();
+        }
+        if self.last_mixer_probe.elapsed() >= Duration::from_secs(2) {
+            self.last_mixer_probe = Instant::now();
+            return super::linux_mixer::hardware_endpoints_ready(&self.info.serial);
+        }
+        false
     }
 
     fn session(&mut self, f: &mut dyn FnMut(&dyn Link) -> Result<()>) -> Result<()> {

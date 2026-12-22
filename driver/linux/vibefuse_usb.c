@@ -207,7 +207,11 @@ static const struct file_operations vibefuse_fops = {
 	.compat_ioctl = compat_ptr_ioctl,
 };
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
 static char *vibefuse_devnode(const struct device *dev, umode_t *mode)
+#else
+static char *vibefuse_devnode(struct device *dev, umode_t *mode)
+#endif
 {
 	if (mode)
 		*mode = 0660;

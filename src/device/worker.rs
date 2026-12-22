@@ -291,6 +291,14 @@ impl<E: FnMut(Event) -> bool> Worker<E> {
             }
             return;
         }
+        if self
+            .device
+            .as_mut()
+            .is_some_and(|device| device.needs_reconnect())
+        {
+            self.disconnect();
+            return;
+        }
         if self.apply_at.is_some_and(|at| now >= at) {
             self.apply();
         }
@@ -762,5 +770,121 @@ mod tests {
             &events,
             |e| matches!(e, Event::Asio(Some(a)) if a.size == 64 && !a.safe_mode),
         );
+    }
+
+    #[test]
+    fn reconnects_when_device_requests_mixer_recovery() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FakeLink;
+        impl super::super::Link for FakeLink {
+            fn get(
+                &self,
+                _request: u8,
+                _value: u16,
+                buf: &mut [u8],
+            ) -> super::super::Result<usize> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            fn set(&self, _request: u8, _value: u16, _data: &[u8]) -> super::super::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FakeDevice {
+            info: DeviceInfo,
+            mixer: bool,
+            trigger: Arc<AtomicBool>,
+            gains_sent: Arc<AtomicUsize>,
+        }
+        impl Device for FakeDevice {
+            fn info(&self) -> &DeviceInfo {
+                &self.info
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+            fn needs_reconnect(&mut self) -> bool {
+                !self.mixer && self.trigger.swap(false, Ordering::Relaxed)
+            }
+            fn session(
+                &mut self,
+                f: &mut dyn FnMut(&dyn super::super::Link) -> super::super::Result<()>,
+            ) -> super::super::Result<()> {
+                f(&FakeLink)
+            }
+            fn sample_rate(&mut self) -> Option<SampleRate> {
+                None
+            }
+            fn set_sample_rate(&mut self, _rate: u32) -> super::super::Result<()> {
+                Ok(())
+            }
+            fn has_mixer(&self) -> bool {
+                self.mixer
+            }
+            fn mixer_set(&mut self, _property: &[u8]) -> super::super::Result<()> {
+                self.gains_sent.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        struct FakeBus {
+            connects: AtomicUsize,
+            trigger: Arc<AtomicBool>,
+            gains_sent: Arc<AtomicUsize>,
+        }
+        impl Bus for FakeBus {
+            fn scan(&mut self) -> super::super::Result<Found> {
+                let n = self.connects.fetch_add(1, Ordering::Relaxed);
+                Ok(Found::Audio(Box::new(FakeDevice {
+                    info: DeviceInfo {
+                        product: "MiniFuse 1".into(),
+                        serial: "TEST".into(),
+                        firmware: "1.5.0".into(),
+                    },
+                    mixer: n >= 1,
+                    trigger: Arc::clone(&self.trigger),
+                    gains_sent: Arc::clone(&self.gains_sent),
+                })))
+            }
+            fn leave_storage_mode(&mut self) -> super::super::Result<()> {
+                Ok(())
+            }
+        }
+
+        let trigger = Arc::new(AtomicBool::new(false));
+        let gains_sent = Arc::new(AtomicUsize::new(0));
+        let bus = FakeBus {
+            connects: AtomicUsize::new(0),
+            trigger: Arc::clone(&trigger),
+            gains_sent: Arc::clone(&gains_sent),
+        };
+        let restore: Restore = Box::new(|_, _, mixer| Restoration {
+            writes: Vec::new(),
+            mixer: mixer.then(Sls::default),
+        });
+        let (tx, events) = mpsc::channel();
+        let _commands = spawn(Box::new(bus), restore, Pace::Visible, move |e| {
+            tx.send(e).is_ok()
+        });
+
+        let Event::Connected { mixer, .. } =
+            next(&events, |e| matches!(e, Event::Connected { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(!mixer);
+
+        trigger.store(true, Ordering::Relaxed);
+        next(&events, |e| matches!(e, Event::Disconnected));
+        let Event::Connected { mixer, .. } =
+            next(&events, |e| matches!(e, Event::Connected { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(mixer);
+        assert!(gains_sent.load(Ordering::Relaxed) > 0);
     }
 }

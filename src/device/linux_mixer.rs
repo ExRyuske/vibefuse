@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::{ManuallyDrop, size_of};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -438,17 +438,26 @@ struct OutputCtx {
 struct NotifyCtx {
     api: &'static PulseAsyncApi,
     mainloop: *mut c_void,
+    alive: Arc<AtomicBool>,
 }
 
-unsafe extern "C" fn on_context_state(_ctx: *mut c_void, userdata: *mut c_void) {
+unsafe extern "C" fn on_context_state(ctx: *mut c_void, userdata: *mut c_void) {
     // SAFETY: `userdata` points to live `NotifyCtx` until mainloop stops.
     let notify = unsafe { &*userdata.cast::<NotifyCtx>() };
+    let state = unsafe { (notify.api.ctx_get_state)(ctx) };
+    if matches!(state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
+        notify.alive.store(false, Ordering::Relaxed);
+    }
     unsafe { (notify.api.ml_signal)(notify.mainloop, 0) };
 }
 
-unsafe extern "C" fn on_stream_state(_stream: *mut c_void, userdata: *mut c_void) {
+unsafe extern "C" fn on_stream_state(stream: *mut c_void, userdata: *mut c_void) {
     // SAFETY: `userdata` points to live `NotifyCtx` until mainloop stops.
     let notify = unsafe { &*userdata.cast::<NotifyCtx>() };
+    let state = unsafe { (notify.api.stream_get_state)(stream) };
+    if matches!(state, PA_STREAM_FAILED | PA_STREAM_TERMINATED) {
+        notify.alive.store(false, Ordering::Relaxed);
+    }
     unsafe { (notify.api.ml_signal)(notify.mainloop, 0) };
 }
 
@@ -597,6 +606,7 @@ struct PulseEngine {
     rec_streams: Vec<*mut c_void>,
     bus_streams: [*mut c_void; OUTPUT_BUSES],
     master_stream: *mut c_void,
+    alive: Arc<AtomicBool>,
     _notify: Box<NotifyCtx>,
     #[allow(clippy::vec_box)]
     // Each InputCtx's address is handed to libpulse as callback userdata.
@@ -626,7 +636,12 @@ impl PulseEngine {
             if mainloop.is_null() {
                 return Err("pa_threaded_mainloop_new failed".into());
             }
-            let notify = Box::new(NotifyCtx { api, mainloop });
+            let alive = Arc::new(AtomicBool::new(true));
+            let notify = Box::new(NotifyCtx {
+                api,
+                mainloop,
+                alive: Arc::clone(&alive),
+            });
             let notify_ptr = (&raw const *notify).cast_mut().cast::<c_void>();
             let ml_api = (api.ml_get_api)(mainloop);
             let app_name = c"VibeFuse Mixer";
@@ -723,6 +738,7 @@ impl PulseEngine {
                 rec_streams: Vec::new(),
                 bus_streams: [std::ptr::null_mut(); OUTPUT_BUSES],
                 master_stream: std::ptr::null_mut(),
+                alive,
                 _notify: notify,
                 _inputs: inputs,
                 _buses: buses,
@@ -1180,13 +1196,27 @@ fn create_virtual_devices() -> std::result::Result<Vec<String>, String> {
     Ok(modules)
 }
 
+pub fn hardware_endpoints_ready(serial: &str) -> bool {
+    find_hardware_endpoints(serial).is_ok()
+}
+
 pub struct PipeWireMixer {
     matrix: Arc<MixerMatrix>,
     engine: Option<PulseEngine>,
     modules: Vec<String>,
 }
 
+impl PulseEngine {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+}
+
 impl PipeWireMixer {
+    pub fn is_healthy(&self) -> bool {
+        self.engine.as_ref().is_some_and(PulseEngine::is_alive)
+    }
+
     pub fn start(serial: &str) -> std::result::Result<Self, String> {
         let (hw_sink, hw_source, hw_channels, rate) = find_hardware_endpoints(serial)?;
         let modules = create_virtual_devices()?;

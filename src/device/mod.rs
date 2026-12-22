@@ -96,6 +96,12 @@ pub trait Device: Send {
         true
     }
 
+    /// Whether the device should be reconnected (for example, to attach or
+    /// recover the Linux PipeWire mixer after login or a PipeWire restart).
+    fn needs_reconnect(&mut self) -> bool {
+        false
+    }
+
     /// Runs `f` with exclusive access to the control interface.
     fn session(&mut self, f: &mut dyn FnMut(&dyn Link) -> Result<()>) -> Result<()>;
 
