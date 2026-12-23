@@ -1,14 +1,16 @@
 //! The effects' stream on Linux via PipeWire / PulseAudio (`pipewire-pulse`
 //! or PulseAudio). Devices are discovered through `pactl` (JSON with plain-text
 //! fallback for older versions) and audio runs through dynamically loaded
-//! `libpulse-simple.so.0` on a dedicated thread so building needs no audio
-//! development headers.
+//! `libpulse.so.0` on a dedicated thread so building needs no audio
+//! development headers. The stream is driven by a bounded event loop, so a
+//! stalled server or microphone is noticed and reopened without hanging.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::ManuallyDrop;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -33,6 +35,9 @@ pub fn buffer_frames(saved: Option<usize>) -> usize {
 
 const OUTPUT_LATENCY_LIMIT: u64 = 250_000;
 const LATENCY_CHECK_PERIOD: Duration = Duration::from_secs(2);
+const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const PUMP_TIMEOUT: Duration = Duration::from_millis(20);
 const DEFAULT_RATE: u32 = 48_000;
 const LOOK: Duration = Duration::from_secs(1);
 const RETRIES: [Duration; 3] = [
@@ -41,8 +46,20 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(5),
 ];
 
-const PA_STREAM_PLAYBACK: c_int = 1;
-const PA_STREAM_RECORD: c_int = 2;
+const PA_CONTEXT_NOFLAGS: c_int = 0;
+const PA_CONTEXT_READY: c_int = 4;
+const PA_CONTEXT_FAILED: c_int = 5;
+const PA_CONTEXT_TERMINATED: c_int = 6;
+const PA_STREAM_READY: c_int = 2;
+const PA_STREAM_FAILED: c_int = 3;
+const PA_STREAM_TERMINATED: c_int = 4;
+const PA_STREAM_INTERPOLATE_TIMING: c_int = 0x0002;
+const PA_STREAM_AUTO_TIMING_UPDATE: c_int = 0x0008;
+const PA_STREAM_ADJUST_LATENCY: c_int = 0x2000;
+const STREAM_FLAGS: c_int =
+    PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_ADJUST_LATENCY;
+const PA_SEEK_RELATIVE: c_int = 0;
+
 #[cfg(target_endian = "big")]
 const PA_SAMPLE_FLOAT32NE: c_int = 6;
 #[cfg(not(target_endian = "big"))]
@@ -66,36 +83,94 @@ struct PaBufferAttr {
     fragsize: u32,
 }
 
-type PaSimpleNewFn = unsafe extern "C" fn(
-    *const c_char,
-    *const c_char,
-    c_int,
-    *const c_char,
+type PaNotifyCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type PaIoNotifyCb = unsafe extern "C" fn(*mut c_void, usize, *mut c_void);
+
+type MainloopNewFn = unsafe extern "C" fn() -> *mut c_void;
+type MainloopFreeFn = unsafe extern "C" fn(*mut c_void);
+type MainloopPrepareFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type MainloopPollFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type MainloopDispatchFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type MainloopGetApiFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+
+type ContextNewFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+type ContextUnrefFn = unsafe extern "C" fn(*mut c_void);
+type ContextSetStateCbFn = unsafe extern "C" fn(*mut c_void, Option<PaNotifyCb>, *mut c_void);
+type ContextConnectFn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *const c_void) -> c_int;
+type ContextDisconnectFn = unsafe extern "C" fn(*mut c_void);
+type ContextGetStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ContextErrnoFn = unsafe extern "C" fn(*const c_void) -> c_int;
+
+type StreamNewFn = unsafe extern "C" fn(
+    *mut c_void,
     *const c_char,
     *const PaSampleSpec,
     *const c_void,
-    *const PaBufferAttr,
-    *mut c_int,
 ) -> *mut c_void;
-type PaSimpleFreeFn = unsafe extern "C" fn(*mut c_void);
-type PaSimpleReadFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_int) -> c_int;
-type PaSimpleWriteFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int;
-type PaSimpleGetLatencyFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> u64;
+type StreamUnrefFn = unsafe extern "C" fn(*mut c_void);
+type StreamSetStateCbFn = unsafe extern "C" fn(*mut c_void, Option<PaNotifyCb>, *mut c_void);
+type StreamSetReadCbFn = unsafe extern "C" fn(*mut c_void, Option<PaIoNotifyCb>, *mut c_void);
+type StreamSetWriteCbFn = unsafe extern "C" fn(*mut c_void, Option<PaIoNotifyCb>, *mut c_void);
+type StreamConnectRecordFn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const PaBufferAttr, c_int) -> c_int;
+type StreamConnectPlaybackFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    *const PaBufferAttr,
+    c_int,
+    *const c_void,
+    *mut c_void,
+) -> c_int;
+type StreamDisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type StreamGetStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type StreamPeekFn = unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut usize) -> c_int;
+type StreamDropFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type StreamWritableSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
+type StreamWriteFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    usize,
+    Option<unsafe extern "C" fn(*mut c_void)>,
+    i64,
+    c_int,
+) -> c_int;
+type StreamGetLatencyFn = unsafe extern "C" fn(*mut c_void, *mut u64, *mut c_int) -> c_int;
 type PaStrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
 
 struct PulseApi {
-    _simple_lib: ManuallyDrop<libloading::Library>,
-    _pulse_lib: Option<ManuallyDrop<libloading::Library>>,
-    new: PaSimpleNewFn,
-    free: PaSimpleFreeFn,
-    read: PaSimpleReadFn,
-    write: PaSimpleWriteFn,
-    get_latency: PaSimpleGetLatencyFn,
-    strerror: Option<PaStrerrorFn>,
+    _lib: ManuallyDrop<libloading::Library>,
+    ml_new: MainloopNewFn,
+    ml_free: MainloopFreeFn,
+    ml_prepare: MainloopPrepareFn,
+    ml_poll: MainloopPollFn,
+    ml_dispatch: MainloopDispatchFn,
+    ml_get_api: MainloopGetApiFn,
+    ctx_new: ContextNewFn,
+    ctx_unref: ContextUnrefFn,
+    ctx_set_state_cb: ContextSetStateCbFn,
+    ctx_connect: ContextConnectFn,
+    ctx_disconnect: ContextDisconnectFn,
+    ctx_get_state: ContextGetStateFn,
+    ctx_errno: ContextErrnoFn,
+    stream_new: StreamNewFn,
+    stream_unref: StreamUnrefFn,
+    stream_set_state_cb: StreamSetStateCbFn,
+    stream_set_read_cb: StreamSetReadCbFn,
+    stream_set_write_cb: StreamSetWriteCbFn,
+    stream_connect_record: StreamConnectRecordFn,
+    stream_connect_playback: StreamConnectPlaybackFn,
+    stream_disconnect: StreamDisconnectFn,
+    stream_get_state: StreamGetStateFn,
+    stream_peek: StreamPeekFn,
+    stream_drop: StreamDropFn,
+    stream_writable_size: StreamWritableSizeFn,
+    stream_write: StreamWriteFn,
+    stream_get_latency: StreamGetLatencyFn,
+    strerror: PaStrerrorFn,
 }
 
-// SAFETY: loaded function pointers remain valid for the process lifetime;
-// `pa_simple` handles themselves are confined to the single audio thread.
+// SAFETY: loaded function pointers remain valid for the process lifetime.
 unsafe impl Send for PulseApi {}
 unsafe impl Sync for PulseApi {}
 
@@ -111,103 +186,497 @@ impl PulseApi {
     fn load() -> Result<Self, String> {
         // SAFETY: loading system PulseAudio client library (also provided by pipewire-pulse).
         unsafe {
-            let simple_lib = libloading::Library::new("libpulse-simple.so.0")
-                .map_err(|_| tr!("Could not load libpulse-simple.so.0"))?;
+            let lib = libloading::Library::new("libpulse.so.0")
+                .map_err(|_| tr!("Could not load libpulse.so.0"))?;
             let load_sym = |name: &[u8]| {
-                simple_lib
-                    .get::<*const c_void>(name)
+                lib.get::<*const c_void>(name)
                     .map(|sym| *sym)
-                    .map_err(|e| format!("libpulse-simple symbol: {e}"))
+                    .map_err(|e| format!("libpulse symbol: {e}"))
             };
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {
                     std::mem::transmute::<*const c_void, $ty>(load_sym($name)?)
                 };
             }
-            let pulse_lib = libloading::Library::new("libpulse.so.0").ok();
-            let strerror = pulse_lib.as_ref().and_then(|lib| {
-                lib.get::<*const c_void>(b"pa_strerror\0")
-                    .ok()
-                    .map(|s| std::mem::transmute::<*const c_void, PaStrerrorFn>(*s))
-            });
             Ok(Self {
-                new: sym!(b"pa_simple_new\0", PaSimpleNewFn),
-                free: sym!(b"pa_simple_free\0", PaSimpleFreeFn),
-                read: sym!(b"pa_simple_read\0", PaSimpleReadFn),
-                write: sym!(b"pa_simple_write\0", PaSimpleWriteFn),
-                get_latency: sym!(b"pa_simple_get_latency\0", PaSimpleGetLatencyFn),
-                strerror,
-                _simple_lib: ManuallyDrop::new(simple_lib),
-                _pulse_lib: pulse_lib.map(ManuallyDrop::new),
+                ml_new: sym!(b"pa_mainloop_new\0", MainloopNewFn),
+                ml_free: sym!(b"pa_mainloop_free\0", MainloopFreeFn),
+                ml_prepare: sym!(b"pa_mainloop_prepare\0", MainloopPrepareFn),
+                ml_poll: sym!(b"pa_mainloop_poll\0", MainloopPollFn),
+                ml_dispatch: sym!(b"pa_mainloop_dispatch\0", MainloopDispatchFn),
+                ml_get_api: sym!(b"pa_mainloop_get_api\0", MainloopGetApiFn),
+                ctx_new: sym!(b"pa_context_new\0", ContextNewFn),
+                ctx_unref: sym!(b"pa_context_unref\0", ContextUnrefFn),
+                ctx_set_state_cb: sym!(b"pa_context_set_state_callback\0", ContextSetStateCbFn),
+                ctx_connect: sym!(b"pa_context_connect\0", ContextConnectFn),
+                ctx_disconnect: sym!(b"pa_context_disconnect\0", ContextDisconnectFn),
+                ctx_get_state: sym!(b"pa_context_get_state\0", ContextGetStateFn),
+                ctx_errno: sym!(b"pa_context_errno\0", ContextErrnoFn),
+                stream_new: sym!(b"pa_stream_new\0", StreamNewFn),
+                stream_unref: sym!(b"pa_stream_unref\0", StreamUnrefFn),
+                stream_set_state_cb: sym!(b"pa_stream_set_state_callback\0", StreamSetStateCbFn),
+                stream_set_read_cb: sym!(b"pa_stream_set_read_callback\0", StreamSetReadCbFn),
+                stream_set_write_cb: sym!(b"pa_stream_set_write_callback\0", StreamSetWriteCbFn),
+                stream_connect_record: sym!(b"pa_stream_connect_record\0", StreamConnectRecordFn),
+                stream_connect_playback: sym!(
+                    b"pa_stream_connect_playback\0",
+                    StreamConnectPlaybackFn
+                ),
+                stream_disconnect: sym!(b"pa_stream_disconnect\0", StreamDisconnectFn),
+                stream_get_state: sym!(b"pa_stream_get_state\0", StreamGetStateFn),
+                stream_peek: sym!(b"pa_stream_peek\0", StreamPeekFn),
+                stream_drop: sym!(b"pa_stream_drop\0", StreamDropFn),
+                stream_writable_size: sym!(b"pa_stream_writable_size\0", StreamWritableSizeFn),
+                stream_write: sym!(b"pa_stream_write\0", StreamWriteFn),
+                stream_get_latency: sym!(b"pa_stream_get_latency\0", StreamGetLatencyFn),
+                strerror: sym!(b"pa_strerror\0", PaStrerrorFn),
+                _lib: ManuallyDrop::new(lib),
             })
         }
     }
 
     fn error_text(&self, code: c_int) -> String {
-        if let Some(strerror) = self.strerror {
-            // SAFETY: `pa_strerror` returns a static NUL-terminated string.
-            let ptr = unsafe { strerror(code) };
-            if !ptr.is_null() {
-                // SAFETY: non-null static C string from libpulse.
-                return unsafe { CStr::from_ptr(ptr) }
-                    .to_string_lossy()
-                    .into_owned();
-            }
+        // SAFETY: `pa_strerror` returns a static NUL-terminated string.
+        let ptr = unsafe { (self.strerror)(code) };
+        if !ptr.is_null() {
+            // SAFETY: non-null static C string from libpulse.
+            return unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned();
         }
         format!("PulseAudio error {code}")
     }
 }
 
-struct PaSimple {
+unsafe extern "C" fn ignore_state(_: *mut c_void, _: *mut c_void) {}
+unsafe extern "C" fn ignore_io(_: *mut c_void, _: usize, _: *mut c_void) {}
+
+struct PulseSession {
     api: &'static PulseApi,
-    ptr: *mut c_void,
+    mainloop: *mut c_void,
+    context: *mut c_void,
+    record: *mut c_void,
+    playback: *mut c_void,
 }
 
-// SAFETY: only one thread reads or writes a given handle at a time, and the
-// handle is only freed after the audio thread exits.
-unsafe impl Send for PaSimple {}
-
-impl PaSimple {
+impl PulseSession {
     fn open(
         api: &'static PulseApi,
-        dir: c_int,
-        device: &str,
-        stream_name: &str,
-        spec: &PaSampleSpec,
-        attr: &PaBufferAttr,
+        sink: &str,
+        source: &str,
+        rate: u32,
+        in_channels: usize,
+        frames: usize,
+        stop: &AtomicBool,
     ) -> Result<Self, String> {
-        let app_name = c"VibeFuse";
-        let dev = CString::new(device).map_err(|_| "invalid audio device name".to_owned())?;
-        let stream =
-            CString::new(stream_name).map_err(|_| "invalid audio stream name".to_owned())?;
-        let mut error: c_int = 0;
-        // SAFETY: all pointers are valid and NUL-terminated for the duration of the call.
-        let ptr = unsafe {
-            (api.new)(
-                std::ptr::null(),
-                app_name.as_ptr(),
-                dir,
-                dev.as_ptr(),
-                stream.as_ptr(),
-                spec,
-                std::ptr::null(),
-                attr,
-                &mut error,
-            )
+        let sink = CString::new(sink).map_err(|_| "invalid audio device name".to_owned())?;
+        let source = CString::new(source).map_err(|_| "invalid audio device name".to_owned())?;
+        let in_spec = PaSampleSpec {
+            format: PA_SAMPLE_FLOAT32NE,
+            rate,
+            channels: in_channels as u8,
         };
-        if ptr.is_null() {
-            return Err(api.error_text(error));
+        let out_spec = PaSampleSpec {
+            format: PA_SAMPLE_FLOAT32NE,
+            rate,
+            channels: 2,
+        };
+        let in_frag = (frames * in_channels * size_of::<f32>()) as u32;
+        let in_attr = PaBufferAttr {
+            maxlength: in_frag * 4,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: in_frag,
+        };
+        let out_block = (frames * 2 * size_of::<f32>()) as u32;
+        let out_attr = PaBufferAttr {
+            maxlength: out_block * 8,
+            tlength: out_block * 4,
+            prebuf: 0,
+            minreq: out_block,
+            fragsize: u32::MAX,
+        };
+        // SAFETY: all handles are owned by this session and freed in `Drop`.
+        unsafe {
+            let mainloop = (api.ml_new)();
+            if mainloop.is_null() {
+                return Err(tr!("PulseAudio main loop failed"));
+            }
+            let mut session = Self {
+                api,
+                mainloop,
+                context: std::ptr::null_mut(),
+                record: std::ptr::null_mut(),
+                playback: std::ptr::null_mut(),
+            };
+            let loop_api = (api.ml_get_api)(mainloop);
+            if loop_api.is_null() {
+                return Err(session.error_text());
+            }
+            let context = (api.ctx_new)(loop_api, c"VibeFuse".as_ptr());
+            if context.is_null() {
+                return Err(session.error_text());
+            }
+            session.context = context;
+            (api.ctx_set_state_cb)(context, Some(ignore_state), std::ptr::null_mut());
+            if (api.ctx_connect)(
+                context,
+                std::ptr::null(),
+                PA_CONTEXT_NOFLAGS,
+                std::ptr::null(),
+            ) < 0
+            {
+                return Err(session.error_text());
+            }
+            session.wait_context(stop, Instant::now() + CONNECT_TIMEOUT)?;
+
+            let record = (api.stream_new)(
+                context,
+                c"VibeFuse Effects Input".as_ptr(),
+                &in_spec,
+                std::ptr::null(),
+            );
+            if record.is_null() {
+                return Err(session.error_text());
+            }
+            session.record = record;
+            (api.stream_set_state_cb)(record, Some(ignore_state), std::ptr::null_mut());
+            (api.stream_set_read_cb)(record, Some(ignore_io), std::ptr::null_mut());
+            if (api.stream_connect_record)(record, source.as_ptr(), &in_attr, STREAM_FLAGS) < 0 {
+                return Err(session.error_text());
+            }
+            session.wait_stream(record, stop, Instant::now() + CONNECT_TIMEOUT)?;
+
+            let playback = (api.stream_new)(
+                context,
+                c"VibeFuse Effects Output".as_ptr(),
+                &out_spec,
+                std::ptr::null(),
+            );
+            if playback.is_null() {
+                return Err(session.error_text());
+            }
+            session.playback = playback;
+            (api.stream_set_state_cb)(playback, Some(ignore_state), std::ptr::null_mut());
+            (api.stream_set_write_cb)(playback, Some(ignore_io), std::ptr::null_mut());
+            if (api.stream_connect_playback)(
+                playback,
+                sink.as_ptr(),
+                &out_attr,
+                STREAM_FLAGS,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ) < 0
+            {
+                return Err(session.error_text());
+            }
+            session.wait_stream(playback, stop, Instant::now() + CONNECT_TIMEOUT)?;
+            Ok(session)
         }
-        Ok(Self { api, ptr })
+    }
+
+    fn error_text(&self) -> String {
+        let code = if self.context.is_null() {
+            0
+        } else {
+            // SAFETY: the context is live for the session.
+            unsafe { (self.api.ctx_errno)(self.context) }
+        };
+        if code <= 0 {
+            tr!("PulseAudio stream failed")
+        } else {
+            self.api.error_text(code)
+        }
+    }
+
+    fn pump(&self, timeout: Duration) -> Result<(), String> {
+        let micros = timeout.as_micros().min(i32::MAX as u128) as c_int;
+        // SAFETY: the main loop is owned by this session and used on one thread.
+        unsafe {
+            if (self.api.ml_prepare)(self.mainloop, micros) < 0
+                || (self.api.ml_poll)(self.mainloop) < 0
+                || (self.api.ml_dispatch)(self.mainloop) < 0
+            {
+                return Err(self.error_text());
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_context(&self, stop: &AtomicBool, deadline: Instant) -> Result<(), String> {
+        loop {
+            // SAFETY: live context.
+            let state = unsafe { (self.api.ctx_get_state)(self.context) };
+            if state == PA_CONTEXT_READY {
+                return Ok(());
+            }
+            if matches!(state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
+                return Err(self.error_text());
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err("effects stream stopped".to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err(tr!("PulseAudio did not respond"));
+            }
+            self.pump(PUMP_TIMEOUT)?;
+        }
+    }
+
+    fn wait_stream(
+        &self,
+        stream: *mut c_void,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        loop {
+            // SAFETY: live stream.
+            let state = unsafe { (self.api.stream_get_state)(stream) };
+            if state == PA_STREAM_READY {
+                return Ok(());
+            }
+            if matches!(state, PA_STREAM_FAILED | PA_STREAM_TERMINATED) {
+                return Err(self.error_text());
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err("effects stream stopped".to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err(tr!("PulseAudio did not respond"));
+            }
+            self.pump(PUMP_TIMEOUT)?;
+        }
+    }
+
+    fn check_ready(&self) -> Result<(), String> {
+        // SAFETY: live handles owned by this session.
+        unsafe {
+            if (self.api.ctx_get_state)(self.context) != PA_CONTEXT_READY
+                || (self.api.stream_get_state)(self.record) != PA_STREAM_READY
+                || (self.api.stream_get_state)(self.playback) != PA_STREAM_READY
+            {
+                return Err(self.error_text());
+            }
+        }
+        Ok(())
+    }
+
+    fn run(
+        self,
+        rate: u32,
+        in_channels: usize,
+        frames: usize,
+        stop: &AtomicBool,
+        progress: &Progress,
+    ) -> Result<(), String> {
+        let rate_f64 = f64::from(rate);
+        let out_frame_bytes = 2 * size_of::<f32>();
+        let max_backlog_frames = rate as usize * 2;
+        let mut in_data: Vec<f32> = Vec::with_capacity(frames * in_channels * 4);
+        let mut in_pos = 0usize;
+        let mut out_data: Vec<f32> = Vec::with_capacity(frames * 2 * 4);
+        let mut out_pos = 0usize;
+        let mut block_out = vec![0.0f32; frames * 2];
+        let mut next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
+
+        while !stop.load(Ordering::Relaxed) {
+            self.pump(PUMP_TIMEOUT)?;
+            self.check_ready()?;
+
+            let mut read_bytes = 0usize;
+            loop {
+                let mut data: *const c_void = std::ptr::null();
+                let mut len = 0usize;
+                // SAFETY: live record stream; `data` is valid until `drop`.
+                let rc = unsafe { (self.api.stream_peek)(self.record, &mut data, &mut len) };
+                if rc < 0 {
+                    return Err(self.error_text());
+                }
+                if len == 0 {
+                    break;
+                }
+                let count = len / size_of::<f32>();
+                if data.is_null() {
+                    in_data.resize(in_data.len() + count, 0.0);
+                } else {
+                    // SAFETY: `peek` promises `len` readable bytes.
+                    let samples = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), count) };
+                    in_data.extend_from_slice(samples);
+                }
+                // SAFETY: pairs with the successful `peek`.
+                if unsafe { (self.api.stream_drop)(self.record) } < 0 {
+                    return Err(self.error_text());
+                }
+                read_bytes = read_bytes.saturating_add(len);
+            }
+            if read_bytes > 0 {
+                progress.touch_input();
+            }
+            if (in_data.len().saturating_sub(in_pos)) / in_channels > max_backlog_frames {
+                return Err("effects input backlog too large".to_owned());
+            }
+
+            while in_data.len().saturating_sub(in_pos) >= frames * in_channels {
+                let start = in_pos;
+                let block = &in_data[start..start + frames * in_channels];
+                let processed = rack::process_with(
+                    frames,
+                    rate_f64,
+                    |i| block[i * in_channels],
+                    |i, sample| {
+                        block_out[i * 2] = sample;
+                        block_out[i * 2 + 1] = sample;
+                    },
+                );
+                if !processed {
+                    for i in 0..frames {
+                        let dry = block[i * in_channels];
+                        block_out[i * 2] = dry;
+                        block_out[i * 2 + 1] = dry;
+                    }
+                }
+                out_data.extend_from_slice(&block_out);
+                in_pos += frames * in_channels;
+            }
+            compact(&mut in_data, &mut in_pos);
+
+            let mut written = 0usize;
+            loop {
+                // SAFETY: live playback stream.
+                let writable = unsafe { (self.api.stream_writable_size)(self.playback) };
+                if writable == usize::MAX {
+                    return Err(self.error_text());
+                }
+                let pending = (out_data.len() - out_pos) * size_of::<f32>();
+                let bytes = writable.min(pending) / out_frame_bytes * out_frame_bytes;
+                if bytes == 0 {
+                    break;
+                }
+                // SAFETY: the slice has `bytes` readable bytes, copied by libpulse.
+                let rc = unsafe {
+                    (self.api.stream_write)(
+                        self.playback,
+                        out_data[out_pos..].as_ptr().cast(),
+                        bytes,
+                        None,
+                        0,
+                        PA_SEEK_RELATIVE,
+                    )
+                };
+                if rc < 0 {
+                    return Err(self.error_text());
+                }
+                out_pos += bytes / size_of::<f32>();
+                written = written.saturating_add(bytes);
+            }
+            if written > 0 {
+                progress.touch_output();
+            }
+            compact(&mut out_data, &mut out_pos);
+            if (out_data.len() - out_pos) / 2 > max_backlog_frames {
+                return Err("effects output backlog too large".to_owned());
+            }
+
+            if Instant::now() >= next_latency_check {
+                let mut latency = 0u64;
+                let mut negative: c_int = 0;
+                // SAFETY: live playback stream and output pointers.
+                let rc = unsafe {
+                    (self.api.stream_get_latency)(self.playback, &mut latency, &mut negative)
+                };
+                if rc >= 0 && (negative != 0 || latency > OUTPUT_LATENCY_LIMIT) {
+                    return Err("effects playback latency is too high".to_owned());
+                }
+                next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
+            }
+        }
+        Ok(())
     }
 }
 
-impl Drop for PaSimple {
+impl Drop for PulseSession {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was returned by `pa_simple_new` and freed once.
-            unsafe { (self.api.free)(self.ptr) };
+        // SAFETY: each live handle is disconnected and released once.
+        unsafe {
+            for stream in [self.record, self.playback] {
+                if !stream.is_null() {
+                    (self.api.stream_disconnect)(stream);
+                    (self.api.stream_unref)(stream);
+                }
+            }
+            if !self.context.is_null() {
+                (self.api.ctx_disconnect)(self.context);
+                (self.api.ctx_unref)(self.context);
+            }
+            if !self.mainloop.is_null() {
+                (self.api.ml_free)(self.mainloop);
+            }
         }
+    }
+}
+
+fn compact(data: &mut Vec<f32>, pos: &mut usize) {
+    if *pos == 0 {
+        return;
+    }
+    if *pos >= data.len() {
+        data.clear();
+        *pos = 0;
+    } else if *pos >= 1024 {
+        let rest = data.len() - *pos;
+        data.copy_within(*pos.., 0);
+        data.truncate(rest);
+        *pos = 0;
+    }
+}
+
+struct Progress {
+    base: Instant,
+    input_ms: AtomicU64,
+    output_ms: AtomicU64,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            input_ms: AtomicU64::new(0),
+            output_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    fn mark_ready(&self) {
+        let now = self.elapsed_ms();
+        self.input_ms.store(now, Ordering::Relaxed);
+        self.output_ms.store(now, Ordering::Relaxed);
+    }
+
+    fn touch_input(&self) {
+        self.input_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    fn touch_output(&self) {
+        self.output_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    fn fresh(&self, timeout: Duration) -> bool {
+        self.fresh_at(Instant::now(), timeout)
+    }
+
+    fn fresh_at(&self, now: Instant, timeout: Duration) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.base)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let timeout = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+        let input_age = elapsed.saturating_sub(self.input_ms.load(Ordering::Relaxed));
+        let output_age = elapsed.saturating_sub(self.output_ms.load(Ordering::Relaxed));
+        input_age <= timeout && output_age <= timeout
     }
 }
 
@@ -620,6 +1089,7 @@ struct Running {
     rate: u32,
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -633,73 +1103,82 @@ impl Running {
         let source = find_minifuse_source()?.ok_or_else(|| tr!("Connect your MiniFuse 1"))?;
         let rate = source.rate;
         let in_channels = source.channels;
-        let in_spec = PaSampleSpec {
-            format: PA_SAMPLE_FLOAT32NE,
-            rate,
-            channels: in_channels as u8,
-        };
-        let out_spec = PaSampleSpec {
-            format: PA_SAMPLE_FLOAT32NE,
-            rate,
-            channels: 2,
-        };
-        let in_frag = (frames * in_channels * size_of::<f32>()) as u32;
-        let in_attr = PaBufferAttr {
-            maxlength: in_frag * 4,
-            tlength: u32::MAX,
-            prebuf: u32::MAX,
-            minreq: u32::MAX,
-            fragsize: in_frag,
-        };
-        let out_block = (frames * 2 * size_of::<f32>()) as u32;
-        let out_attr = PaBufferAttr {
-            maxlength: out_block * 8,
-            tlength: out_block * 4,
-            prebuf: 0,
-            minreq: out_block,
-            fragsize: u32::MAX,
-        };
-        let record = PaSimple::open(
-            api,
-            PA_STREAM_RECORD,
-            &source.name,
-            "VibeFuse Effects Input",
-            &in_spec,
-            &in_attr,
-        )?;
-        let playback = PaSimple::open(
-            api,
-            PA_STREAM_PLAYBACK,
-            sink,
-            "VibeFuse Effects Output",
-            &out_spec,
-            &out_attr,
-        )?;
-
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let progress = Arc::new(Progress::new());
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let sink_name = sink.to_owned();
+        let source_name = source.name.clone();
         let stop_flag = Arc::clone(&stop);
         let alive_flag = Arc::clone(&alive);
+        let progress_flag = Arc::clone(&progress);
         let worker = thread::Builder::new()
             .name("vibefuse-effects-audio".into())
             .spawn(move || {
-                audio_loop(record, playback, rate, in_channels, frames, &stop_flag);
-                alive_flag.store(false, Ordering::Relaxed);
+                let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    PulseSession::open(
+                        api,
+                        &sink_name,
+                        &source_name,
+                        rate,
+                        in_channels,
+                        frames,
+                        &stop_flag,
+                    )
+                }));
+                let session = match opened {
+                    Ok(Ok(session)) => session,
+                    Ok(Err(error)) => {
+                        let _ = ready_tx.send(Err(error));
+                        alive_flag.store(false, Ordering::Release);
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = ready_tx.send(Err(tr!("PulseAudio stream failed")));
+                        alive_flag.store(false, Ordering::Release);
+                        return;
+                    }
+                };
+                progress_flag.mark_ready();
+                if ready_tx.send(Ok(())).is_ok() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = session.run(rate, in_channels, frames, &stop_flag, &progress_flag);
+                    }));
+                }
+                alive_flag.store(false, Ordering::Release);
             })
             .map_err(|e| format!("effects audio thread: {e}"))?;
 
-        Ok(Self {
-            sink: sink.to_owned(),
-            source,
-            rate,
-            stop,
-            alive,
-            worker: Some(worker),
-        })
+        match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
+            Ok(Ok(())) => Ok(Self {
+                sink: sink.to_owned(),
+                source,
+                rate,
+                stop,
+                alive,
+                progress,
+                worker: Some(worker),
+            }),
+            Ok(Err(error)) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = worker.join();
+                Err(error)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = worker.join();
+                Err(tr!("PulseAudio did not respond"))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = worker.join();
+                Err(tr!("PulseAudio stream failed"))
+            }
+        }
     }
 
     fn healthy(&self) -> bool {
-        if !self.alive.load(Ordering::Relaxed) {
+        if !self.alive.load(Ordering::Acquire) || !self.progress.fresh(STALL_TIMEOUT) {
             return false;
         }
         let Ok(sinks) = list_sinks() else {
@@ -721,63 +1200,6 @@ impl Drop for Running {
     }
 }
 
-fn audio_loop(
-    record: PaSimple,
-    playback: PaSimple,
-    rate: u32,
-    in_channels: usize,
-    frames: usize,
-    stop: &AtomicBool,
-) {
-    let mut in_buf = vec![0.0f32; frames * in_channels];
-    let mut out_buf = vec![0.0f32; frames * 2];
-    let in_bytes = in_buf.len() * size_of::<f32>();
-    let out_bytes = out_buf.len() * size_of::<f32>();
-    let mut error: c_int = 0;
-    let rate_f64 = f64::from(rate);
-    let mut next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
-
-    while !stop.load(Ordering::Relaxed) {
-        // SAFETY: `record.ptr` is live on this thread and `in_buf` has `in_bytes` bytes.
-        let read_rc = unsafe {
-            (record.api.read)(record.ptr, in_buf.as_mut_ptr().cast(), in_bytes, &mut error)
-        };
-        if read_rc < 0 {
-            break;
-        }
-        let processed = rack::process_with(
-            frames,
-            rate_f64,
-            |i| in_buf[i * in_channels],
-            |i, sample| {
-                out_buf[i * 2] = sample;
-                out_buf[i * 2 + 1] = sample;
-            },
-        );
-        if !processed {
-            for i in 0..frames {
-                let dry = in_buf[i * in_channels];
-                out_buf[i * 2] = dry;
-                out_buf[i * 2 + 1] = dry;
-            }
-        }
-        // SAFETY: `playback.ptr` is live on this thread and `out_buf` has `out_bytes` bytes.
-        let write_rc = unsafe {
-            (playback.api.write)(playback.ptr, out_buf.as_ptr().cast(), out_bytes, &mut error)
-        };
-        if write_rc < 0 {
-            break;
-        }
-        if Instant::now() >= next_latency_check {
-            let latency = unsafe { (playback.api.get_latency)(playback.ptr, &mut error) };
-            if error < 0 || latency == u64::MAX || latency > OUTPUT_LATENCY_LIMIT {
-                break;
-            }
-            next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,6 +1217,46 @@ mod tests {
         assert_eq!(offset_of!(PaBufferAttr, prebuf), 8);
         assert_eq!(offset_of!(PaBufferAttr, minreq), 12);
         assert_eq!(offset_of!(PaBufferAttr, fragsize), 16);
+    }
+
+    #[test]
+    fn progress_detects_a_stalled_input_or_output() {
+        let start = Instant::now();
+        let progress = Progress {
+            base: start,
+            input_ms: AtomicU64::new(100),
+            output_ms: AtomicU64::new(100),
+        };
+        let timeout = Duration::from_secs(3);
+        assert!(progress.fresh_at(start + Duration::from_secs(3), timeout));
+        assert!(!progress.fresh_at(start + Duration::from_millis(3_101), timeout));
+        progress.input_ms.store(3_200, Ordering::Relaxed);
+        assert!(!progress.fresh_at(start + Duration::from_secs(4), timeout));
+        progress.output_ms.store(3_200, Ordering::Relaxed);
+        assert!(progress.fresh_at(start + Duration::from_secs(4), timeout));
+        assert!(!progress.fresh_at(start + Duration::from_millis(6_201), timeout));
+        progress.output_ms.store(6_300, Ordering::Relaxed);
+        assert!(!progress.fresh_at(start + Duration::from_millis(6_300), timeout));
+        progress.input_ms.store(6_300, Ordering::Relaxed);
+        assert!(progress.fresh_at(start + Duration::from_millis(6_300), timeout));
+    }
+
+    #[test]
+    fn compact_keeps_pending_audio_in_order() {
+        let mut data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let mut pos = 3;
+        compact(&mut data, &mut pos);
+        assert_eq!((data.as_slice(), pos), (&[1.0, 2.0, 3.0, 4.0, 5.0][..], 3));
+        pos = 1024;
+        let mut data: Vec<f32> = (0..1030).map(|i| i as f32).collect();
+        compact(&mut data, &mut pos);
+        assert_eq!(data, (1024..1030).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(pos, 0);
+        let mut data = vec![1.0, 2.0];
+        let mut pos = 2;
+        compact(&mut data, &mut pos);
+        assert!(data.is_empty());
+        assert_eq!(pos, 0);
     }
 
     #[test]

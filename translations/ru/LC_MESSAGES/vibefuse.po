@@ -225,29 +225,8 @@ msgstr "Проверить"
 msgid "Checking…"
 msgstr "Проверяю…"
 
-msgid "PipeWire system quantum"
-msgstr "Системный квант PipeWire"
-
-msgid "Affects all audio apps until PipeWire restarts."
-msgstr "Меняет буфер для всех аудиоприложений до перезапуска PipeWire."
-
-msgid "Default"
-msgstr "По умолчанию"
-
 msgid "Default ({})"
 msgstr "По умолчанию ({})"
-
-msgid "Configured default: {} samples."
-msgstr "По умолчанию в системе: {} сэмплов."
-
-msgid "PipeWire settings are unavailable."
-msgstr "Настройки PipeWire недоступны."
-
-msgid "PipeWire did not confirm the new quantum."
-msgstr "PipeWire не подтвердил новый квант."
-
-msgid "Could not set the PipeWire quantum: {}"
-msgstr "Не удалось изменить квант PipeWire: {}"
 
 msgid "Effects buffer size"
 msgstr "Размер буфера эффектов"
@@ -501,5 +480,14 @@ msgstr "Вход 1 с этими эффектами звучит на выбра
 msgid "PipeWire / PulseAudio is not available"
 msgstr "PipeWire / PulseAudio недоступен"
 
-msgid "Could not load libpulse-simple.so.0"
-msgstr "Не удалось загрузить libpulse-simple.so.0"
+msgid "Could not load libpulse.so.0"
+msgstr "Не удалось загрузить libpulse.so.0"
+
+msgid "PulseAudio main loop failed"
+msgstr "Не удалось запустить цикл PulseAudio"
+
+msgid "PulseAudio stream failed"
+msgstr "Ошибка аудиопотока PulseAudio"
+
+msgid "PulseAudio did not respond"
+msgstr "PulseAudio не отвечает"
