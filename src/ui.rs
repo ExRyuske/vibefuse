@@ -2805,8 +2805,12 @@ mod tests {
                 is_instrument: false,
             }];
             c.fx_adding = true;
+            c.refresh_fx_library();
             c.push();
         });
+        control(&app, "VibeFuse")
+            .unwrap()
+            .invoke_accessible_default_action();
         // Picking the first effect switches the effects on.
         control(&app, "Test Amplifier")
             .unwrap()
