@@ -345,6 +345,12 @@ msgstr "Папка…"
 msgid "Rescan"
 msgstr "Найти заново"
 
+msgid "Search plugins"
+msgstr "Поиск плагинов"
+
+msgid "Other"
+msgstr "Другие"
+
 msgid "Cancel"
 msgstr "Отмена"
 
@@ -383,6 +389,9 @@ msgstr "{} уронил VibeFuse при проверке и пропускает
 
 msgid "No effects found. Add the folder you keep plug-ins in."
 msgstr "Эффекты не найдены. Добавьте папку, где лежат плагины."
+
+msgid "No plugins match this search."
+msgstr "Плагины по этому запросу не найдены."
 
 msgid "Effects imported"
 msgstr "Эффекты импортированы"

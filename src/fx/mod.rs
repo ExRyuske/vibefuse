@@ -14,6 +14,8 @@ mod scan;
 #[cfg(windows)]
 pub mod asio;
 mod ladspa;
+#[cfg(target_os = "linux")]
+mod lv2;
 pub mod output;
 mod vst2;
 mod vst3;
@@ -36,6 +38,8 @@ pub(crate) use ladspa::tests::build_amplifier;
 pub enum Format {
     Vst3,
     Vst2,
+    /// LV2 bundles, available on Linux.
+    Lv2,
     /// Audio Units, kept only so exported chains from macOS still parse.
     Au,
     Ladspa,
@@ -43,12 +47,16 @@ pub enum Format {
 
 impl Format {
     /// The formats of this system, in the order the list shows them.
+    #[cfg(target_os = "linux")]
+    pub const ALL: &[Format] = &[Format::Vst3, Format::Vst2, Format::Lv2, Format::Ladspa];
+    #[cfg(windows)]
     pub const ALL: &[Format] = &[Format::Vst3, Format::Vst2, Format::Ladspa];
 
     pub fn label(self) -> &'static str {
         match self {
             Format::Vst3 => "VST3",
             Format::Vst2 => "VST2",
+            Format::Lv2 => "LV2",
             Format::Au => "AU",
             Format::Ladspa => "LADSPA",
         }
@@ -60,6 +68,8 @@ impl Format {
             Format::Vst3 => &["vst3"],
             Format::Vst2 if cfg!(windows) => &["dll"],
             Format::Vst2 => &["so"],
+            Format::Lv2 if cfg!(target_os = "linux") => &["lv2"],
+            Format::Lv2 => &[],
             Format::Ladspa if cfg!(windows) => &["dll"],
             Format::Ladspa => &["so"],
             Format::Au => &[],
@@ -70,6 +80,10 @@ impl Format {
         match self {
             Format::Vst3 => Some(Box::new(vst3::Vst3Format)),
             Format::Vst2 => Some(Box::new(vst2::Vst2Format)),
+            #[cfg(target_os = "linux")]
+            Format::Lv2 => Some(Box::new(lv2::Lv2Format)),
+            #[cfg(windows)]
+            Format::Lv2 => None,
             Format::Ladspa => Some(Box::new(ladspa::LadspaFormat)),
             Format::Au => None,
         }

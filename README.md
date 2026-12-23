@@ -9,7 +9,7 @@ A control panel for the Arturia MiniFuse 1 audio interface on Linux and Windows.
 - Input settings (INST, +48V, Direct monitor), level meters and the sample rate.
 - A mixer with three mixes: Monitor & Phones, Mix 3/4 and Mix 5/6 (via Arturia's driver
   on Windows).
-- Effects on the microphone: VST3, VST2 and LADSPA plug-ins.
+- Effects on the microphone: VST3, VST2 and LADSPA plug-ins; LV2 on Linux.
 - Settings are restored every time the interface is connected.
 - Presets compatible with MiniFuse Control Center.
 - Runs in the system tray. English and Russian.
@@ -30,24 +30,27 @@ Download the latest version from the Releases page.
 ![Effects](docs/effects.png)
 
 Press FX on the input, then Add…. VibeFuse runs VST3, VST2 and LADSPA plug-ins on Input 1,
-top to bottom, and plays the result on the output you choose. The switch beside each plug-in
-bypasses it, and Open shows its own window. Its settings are on the page too, with sliders;
+and LV2 on Linux, top to bottom, then plays the result on the output you choose. Search the
+installed list by plug-in name, folder name or format; matching folders expand automatically.
+The switch beside each plug-in bypasses it, and Open shows its own window. Its settings are on the
+page too, with sliders;
 click a value to type one, like `-6 dB` or `50%`. VibeFuse looks for plug-ins in the usual
 folders; Folder… adds another one. A chain exports to a file and imports on another computer,
 where a missing plug-in is looked for by name.
 
-The effects add no buffer of their own, only the delay a plug-in reports (a limiter's
-lookahead, say):
+The effects add the delay a plug-in reports (a limiter's lookahead, say), and the Linux path
+keeps a small playback reserve to protect against desktop scheduling jitter:
 
 - **Linux.** The output is any PipeWire / PulseAudio sink (via `pipewire-pulse` or PulseAudio).
-  The effects run in blocks of 128 samples (2.7 ms at 48 kHz). Plug-in windows open via X11 /
-  XWayland when `DISPLAY` is available.
+  The effects run in blocks of 256 samples (5.3 ms at 48 kHz). A stalled or unhealthy stream
+  is reopened automatically. Plug-in windows open via X11 / XWayland when `DISPLAY` is available.
 - **Windows.** The output is a pair of outputs of Arturia's ASIO driver, at the buffer size
   set in Settings. Out 3/4 come back in the mixer as Virtual 3/4. While the effects are on,
   other programs cannot use ASIO: switch them off to free it.
 
 Plug-ins load into VibeFuse itself, so a faulty one can take it down. One that crashes it
-while being looked at is skipped until it changes.
+while being looked at is skipped until it changes. Linux LV2 support uses the system Lilv
+library (`lilv` on Arch/CachyOS, `liblilv-0-0` on Debian/Ubuntu); other formats work without it.
 
 ## Build
 

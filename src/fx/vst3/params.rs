@@ -1,4 +1,4 @@
-//! Parameters: read from the `IEditController`, and delivered to `process`
+//! Parameters: read from the `IEditController`, and exchanged with `process`
 //! through `IParameterChanges`. Setting a value on the controller alone does
 //! nothing to the sound: the host passes every change to the processor.
 
@@ -123,7 +123,7 @@ impl IParamValueQueueTrait for ParamQueue {
     }
 }
 
-/// The queues of one block, given to the plug-in as `inputParameterChanges`.
+/// The queues for one block, given to the plug-in as input or output changes.
 pub struct ParamChanges {
     queues: Vec<ComWrapper<ParamQueue>>,
     /// Taken once: taking them per block would add a reference each time

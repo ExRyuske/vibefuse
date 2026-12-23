@@ -19,8 +19,11 @@ use super::{Output, Status};
 use crate::fx::rack;
 use crate::tr;
 
-/// 2.7 ms at 48 kHz.
-const BUFFER_FRAMES: usize = 128;
+/// 5.3 ms at 48 kHz. A larger period gives the plug-in chain enough time to
+/// survive normal desktop scheduling jitter without making the path sluggish.
+const BUFFER_FRAMES: usize = 256;
+const OUTPUT_LATENCY_LIMIT: u64 = 250_000;
+const LATENCY_CHECK_PERIOD: Duration = Duration::from_secs(2);
 const DEFAULT_RATE: u32 = 48_000;
 const LOOK: Duration = Duration::from_secs(1);
 const RETRIES: [Duration; 3] = [
@@ -68,6 +71,7 @@ type PaSimpleNewFn = unsafe extern "C" fn(
 type PaSimpleFreeFn = unsafe extern "C" fn(*mut c_void);
 type PaSimpleReadFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_int) -> c_int;
 type PaSimpleWriteFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int;
+type PaSimpleGetLatencyFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> u64;
 type PaStrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
 
 struct PulseApi {
@@ -77,6 +81,7 @@ struct PulseApi {
     free: PaSimpleFreeFn,
     read: PaSimpleReadFn,
     write: PaSimpleWriteFn,
+    get_latency: PaSimpleGetLatencyFn,
     strerror: Option<PaStrerrorFn>,
 }
 
@@ -121,6 +126,7 @@ impl PulseApi {
                 free: sym!(b"pa_simple_free\0", PaSimpleFreeFn),
                 read: sym!(b"pa_simple_read\0", PaSimpleReadFn),
                 write: sym!(b"pa_simple_write\0", PaSimpleWriteFn),
+                get_latency: sym!(b"pa_simple_get_latency\0", PaSimpleGetLatencyFn),
                 strerror,
                 _simple_lib: ManuallyDrop::new(simple_lib),
                 _pulse_lib: pulse_lib.map(ManuallyDrop::new),
@@ -200,6 +206,7 @@ impl Drop for PaSimple {
 struct Shared {
     wanted: Option<String>,
     refresh: bool,
+    restart: bool,
     outputs: Vec<Output>,
     status: Status,
 }
@@ -207,6 +214,7 @@ struct Shared {
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     wanted: None,
     refresh: false,
+    restart: false,
     outputs: Vec::new(),
     status: Status {
         rate: None,
@@ -244,6 +252,15 @@ pub fn set(output: Option<&str>) {
 }
 
 pub fn tick() {}
+
+/// Reopens the selected output, including when the same one is picked again.
+pub fn restart() {
+    let mut state = shared();
+    state.restart = true;
+    WAKE.notify_all();
+    drop(state);
+    start_thread();
+}
 
 /// Asks for the list of outputs; it arrives in [`outputs`] shortly.
 pub fn refresh() {
@@ -505,15 +522,19 @@ fn run() {
     let mut seen: Option<String> = None;
     let mut listed = false;
     loop {
-        let (wanted, refresh) = {
+        let (wanted, refresh, restart) = {
             let mut shared = shared();
-            if listed && !shared.refresh && shared.wanted == seen {
+            if listed && !shared.refresh && !shared.restart && shared.wanted == seen {
                 shared = WAKE
                     .wait_timeout(shared, LOOK)
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .0;
             }
-            (shared.wanted.clone(), std::mem::take(&mut shared.refresh))
+            (
+                shared.wanted.clone(),
+                std::mem::take(&mut shared.refresh),
+                std::mem::take(&mut shared.restart),
+            )
         };
         seen = wanted.clone();
         let mut list_error = None;
@@ -529,9 +550,10 @@ fn run() {
             }
             listed = true;
         }
-        if running
-            .as_ref()
-            .is_some_and(|r| Some(&r.sink) != wanted.as_ref() || !r.healthy())
+        if restart
+            || running
+                .as_ref()
+                .is_some_and(|r| Some(&r.sink) != wanted.as_ref() || !r.healthy())
         {
             running = None;
             retry = None;
@@ -617,8 +639,8 @@ impl Running {
         };
         let out_block = (BUFFER_FRAMES * 2 * size_of::<f32>()) as u32;
         let out_attr = PaBufferAttr {
-            maxlength: out_block * 4,
-            tlength: out_block * 2,
+            maxlength: out_block * 8,
+            tlength: out_block * 4,
             prebuf: 0,
             minreq: out_block,
             fragsize: u32::MAX,
@@ -698,6 +720,7 @@ fn audio_loop(
     let out_bytes = out_buf.len() * size_of::<f32>();
     let mut error: c_int = 0;
     let rate_f64 = f64::from(rate);
+    let mut next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
 
     while !stop.load(Ordering::Relaxed) {
         // SAFETY: `record.ptr` is live on this thread and `in_buf` has `in_bytes` bytes.
@@ -729,6 +752,13 @@ fn audio_loop(
         };
         if write_rc < 0 {
             break;
+        }
+        if Instant::now() >= next_latency_check {
+            let latency = unsafe { (playback.api.get_latency)(playback.ptr, &mut error) };
+            if error < 0 || latency == u64::MAX || latency > OUTPUT_LATENCY_LIMIT {
+                break;
+            }
+            next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
         }
     }
 }

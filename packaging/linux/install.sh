@@ -37,6 +37,11 @@ fi
 
 echo "Installed VibeFuse to $bin_dir/vibefuse"
 
+if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'liblilv-0\.so\.0'; then
+	echo "LV2 plug-ins need Lilv. Install it with 'sudo pacman -S lilv' or 'sudo apt install liblilv-0-0'."
+	echo "VST3, VST2 and LADSPA plug-ins work without Lilv."
+fi
+
 if [ "$user_only" -eq 1 ]; then
 	exit 0
 fi

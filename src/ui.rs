@@ -9,6 +9,7 @@
 //! panel costs nothing.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -757,6 +758,23 @@ fn connect(app: &App) {
     app.on_fx_pick(|row| {
         with(|c| c.pick_effect(row));
     });
+    app.on_fx_search_changed(|query| {
+        with(|c| {
+            c.fx_search = query.to_string();
+            c.refresh_fx_library();
+            c.push();
+        });
+    });
+    app.on_fx_folder_toggle(|folder| {
+        with(|c| {
+            let folder = folder.to_string();
+            let key = fx_library_vendor_key(&folder);
+            if !c.fx_library_expanded.remove(&key) {
+                c.fx_library_expanded.insert(key);
+            }
+            c.push();
+        });
+    });
     app.on_fx_add_folder(|| {
         let Some(folder) = rfd::FileDialog::new()
             .set_title(tr!("Folder with plug-ins"))
@@ -937,6 +955,11 @@ struct Controller {
     fx_adding: bool,
     /// The installed plug-ins, once looked for.
     fx_library: Vec<fx::Descriptor>,
+    /// The installed list after searching, grouped alphabetically by vendor.
+    fx_library_visible: Vec<fx::Descriptor>,
+    fx_search: String,
+    /// Groups the user opened in the plug-in picker.
+    fx_library_expanded: HashSet<String>,
     /// Said above that list, e.g. while scanning.
     fx_library_text: String,
     /// Parameter ids of the rows the page shows.
@@ -1056,6 +1079,9 @@ impl Controller {
             fx_selected: None,
             fx_adding: false,
             fx_library: Vec::new(),
+            fx_library_visible: Vec::new(),
+            fx_search: String::new(),
+            fx_library_expanded: HashSet::new(),
             fx_library_text: String::new(),
             fx_param_ids: Vec::new(),
             fx_loaded: false,
@@ -1944,6 +1970,8 @@ impl Controller {
             self.schedule_save();
         }
         self.push();
+        #[cfg(target_os = "linux")]
+        fx::output::restart();
     }
 
     /// Where the effects play, or why they do not.
@@ -2009,22 +2037,61 @@ impl Controller {
         }
         app.set_fx_selected(self.fx_selected.map_or(-1, |i| i as i32));
         app.set_fx_adding(self.fx_adding);
-        let library: Vec<FxPlugin> = self
-            .fx_library
-            .iter()
-            .map(|d| FxPlugin {
-                name: d.name.as_str().into(),
-                detail: if d.vendor.is_empty() {
-                    d.format.label().into()
-                } else {
-                    format!("{} · {}", d.vendor, d.format.label()).into()
-                },
-            })
-            .collect();
+        let mut library = Vec::new();
+        let mut start = 0;
+        while start < self.fx_library_visible.len() {
+            let first = &self.fx_library_visible[start];
+            let vendor_key = fx_library_vendor_key(&first.vendor);
+            let folder_name = if first.vendor.trim().is_empty() {
+                tr!("Other")
+            } else {
+                first.vendor.trim().to_owned()
+            };
+            let mut end = start + 1;
+            while end < self.fx_library_visible.len()
+                && fx_library_vendor_key(&self.fx_library_visible[end].vendor) == vendor_key
+            {
+                end += 1;
+            }
+            let expanded = self.fx_library_expanded.contains(&vendor_key);
+            library.push(FxPlugin {
+                name: folder_name.into(),
+                detail: String::new().into(),
+                folder: true,
+                group_key: vendor_key.into(),
+                plugin_index: -1,
+                expanded,
+            });
+            if expanded {
+                for (plugin_index, descriptor) in self
+                    .fx_library_visible
+                    .iter()
+                    .enumerate()
+                    .take(end)
+                    .skip(start)
+                {
+                    library.push(FxPlugin {
+                        name: descriptor.name.as_str().into(),
+                        detail: descriptor.format.label().into(),
+                        folder: false,
+                        group_key: "".into(),
+                        plugin_index: plugin_index as i32,
+                        expanded: false,
+                    });
+                }
+            }
+            start = end;
+        }
         if app.get_fx_library().iter().ne(library.iter().cloned()) {
             app.set_fx_library(ModelRc::new(VecModel::from(library)));
         }
-        app.set_fx_library_text(self.fx_library_text.as_str().into());
+        let library_text = if !self.fx_library.is_empty() && self.fx_library_visible.is_empty() {
+            tr!("No plugins match this search.")
+        } else {
+            self.fx_library_text.clone()
+        };
+        app.set_fx_library_text(library_text.as_str().into());
+        app.set_fx_search(self.fx_search.as_str().into());
         self.push_fx_params(app);
     }
 
@@ -2102,6 +2169,7 @@ impl Controller {
     fn scan_effects(&mut self, fresh: bool) {
         self.effects.scan(fresh);
         self.fx_library = self.effects.installed().to_vec();
+        self.refresh_fx_library();
         self.fx_library_text = match self.effects.crashed() {
             Some(path) => tr!(
                 "{} crashed VibeFuse while it was looked at, and is skipped until it changes.",
@@ -2115,9 +2183,41 @@ impl Controller {
         self.push();
     }
 
+    fn refresh_fx_library(&mut self) {
+        let query = self.fx_search.trim().to_lowercase();
+        self.fx_library_visible = self
+            .fx_library
+            .iter()
+            .filter(|plugin| {
+                query.is_empty()
+                    || plugin.name.to_lowercase().contains(&query)
+                    || plugin.vendor.to_lowercase().contains(&query)
+                    || plugin.format.label().to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        self.fx_library_visible.sort_by(|a, b| {
+            let a_vendor = fx_library_vendor_key(&a.vendor);
+            let b_vendor = fx_library_vendor_key(&b.vendor);
+            a_vendor
+                .is_empty()
+                .cmp(&b_vendor.is_empty())
+                .then(a_vendor.cmp(&b_vendor))
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then(a.format.label().cmp(b.format.label()))
+        });
+        if !query.is_empty() {
+            self.fx_library_expanded.extend(
+                self.fx_library_visible
+                    .iter()
+                    .map(|plugin| fx_library_vendor_key(&plugin.vendor)),
+            );
+        }
+    }
+
     fn pick_effect(&mut self, row: i32) {
         let Some(descriptor) = index_of(row)
-            .and_then(|row| self.fx_library.get(row))
+            .and_then(|row| self.fx_library_visible.get(row))
             .cloned()
         else {
             return;
@@ -2183,6 +2283,10 @@ impl Controller {
         }
         self.push();
     }
+}
+
+fn fx_library_vendor_key(vendor: &str) -> String {
+    vendor.trim().to_lowercase()
 }
 
 fn fx_row(param: &fx::Param) -> FxParam {

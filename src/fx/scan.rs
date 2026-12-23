@@ -52,6 +52,15 @@ pub fn default_paths(format: Format) -> Vec<PathBuf> {
             ]);
             paths
         }
+        Format::Lv2 => {
+            let mut paths = env_paths("LV2_PATH");
+            paths.extend([
+                home.join(".lv2"),
+                PathBuf::from("/usr/lib/lv2"),
+                PathBuf::from("/usr/local/lib/lv2"),
+            ]);
+            paths
+        }
         Format::Au => Vec::new(),
     }
 }
@@ -77,7 +86,7 @@ pub fn default_paths(format: Format) -> Vec<PathBuf> {
             PathBuf::from(r"C:\VSTPlugins"),
         ],
         // LADSPA has no place on Windows: only the folders the user adds.
-        Format::Ladspa | Format::Au => Vec::new(),
+        Format::Ladspa | Format::Lv2 | Format::Au => Vec::new(),
     }
 }
 
@@ -86,7 +95,11 @@ pub fn default_paths(format: Format) -> Vec<PathBuf> {
 pub fn candidates(format: Format, roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for root in roots {
-        walk(root, format.extensions(), 0, &mut found);
+        if matches_extension(root, format.extensions()) {
+            found.push(root.clone());
+        } else {
+            walk(root, format.extensions(), 0, &mut found);
+        }
     }
     found
 }
@@ -100,16 +113,22 @@ fn walk(dir: &Path, extensions: &[&str], depth: usize, out: &mut Vec<PathBuf>) {
         return;
     };
     for path in entries.flatten().map(|entry| entry.path()) {
-        let matches = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)));
-        if matches {
+        if matches_extension(&path, extensions) {
             out.push(path);
         } else if path.is_dir() {
             walk(&path, extensions, depth + 1, out);
         }
     }
+}
+
+fn matches_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extensions
+                .iter()
+                .any(|item| extension.eq_ignore_ascii_case(item))
+        })
 }
 
 /// What earlier scans found, by file.
@@ -271,11 +290,28 @@ fn probe(
 }
 
 fn modified(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_secs())
+    fn seconds(path: &Path) -> u64 {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_secs())
+    }
+
+    fn newest(path: &Path, depth: usize) -> u64 {
+        let current = seconds(path);
+        if depth >= 8 || !path.is_dir() {
+            return current;
+        }
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| newest(&entry.path(), depth + 1))
+            .fold(current, u64::max)
+    }
+
+    newest(path, 0)
 }
 
 #[cfg(test)]

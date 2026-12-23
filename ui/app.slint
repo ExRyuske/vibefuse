@@ -52,6 +52,10 @@ export struct FxParam {
 export struct FxPlugin {
     name: string,
     detail: string,
+    folder: bool,
+    group-key: string,
+    plugin-index: int,
+    expanded: bool,
 }
 
 // A renamable channel: the shown name and the channel it stands for.
@@ -1964,6 +1968,7 @@ export component App inherits Window {
     in property <bool> fx-adding;
     in property <[FxPlugin]> fx-library;
     in property <string> fx-library-text;
+    in property <string> fx-search;
     // Where the effects play.
     in property <[string]> fx-outputs;
     in property <int> fx-output-index: -1;
@@ -2018,6 +2023,8 @@ export component App inherits Window {
     callback fx-add();
     callback fx-cancel-add();
     callback fx-pick(int);
+    callback fx-search-changed(string);
+    callback fx-folder-toggle(string);
     callback fx-rescan();
     callback fx-add-folder();
     callback fx-import();
@@ -2504,6 +2511,45 @@ export component App inherits Window {
                             }
                         }
 
+                        HorizontalLayout {
+                            spacing: 6px;
+
+                            Text {
+                                text: @tr("Search plugins");
+                                color: Theme.muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.control;
+                                accessible-role: text-input;
+                                accessible-label: @tr("Search plugins");
+                                accessible-value: root.fx-search;
+
+                                input := TextInput {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text: root.fx-search;
+                                    single-line: true;
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    selection-background-color: Theme.accent;
+                                    selection-foreground-color: Theme.on-accent;
+                                    edited => {
+                                        root.fx-search-changed(self.text);
+                                    }
+                                }
+                            }
+                        }
+
                         if root.fx-library-text != "": Text {
                             text: root.fx-library-text;
                             color: Theme.muted;
@@ -2514,40 +2560,61 @@ export component App inherits Window {
                         ListView {
                             vertical-stretch: 1;
                             for plugin[index] in root.fx-library: Rectangle {
-                                height: 38px;
+                                height: plugin.folder ? 34px : 38px;
                                 border-radius: 6px;
-                                background: pick.has-hover ? Theme.hover : transparent;
+                                background: activate.has-hover ? Theme.hover : (plugin.folder ? Theme.control : transparent);
                                 accessible-role: list-item;
                                 accessible-label: plugin.name;
                                 accessible-action-default => {
-                                    root.fx-pick(index);
+                                    if plugin.folder {
+                                        root.fx-folder-toggle(plugin.group-key);
+                                    } else {
+                                        root.fx-pick(plugin.plugin-index);
+                                    }
                                 }
 
-                                VerticalLayout {
-                                    padding-left: 8px;
+                                HorizontalLayout {
+                                    padding-left: plugin.folder ? 8px : 26px;
                                     padding-right: 8px;
-                                    alignment: center;
+                                    spacing: 8px;
+                                    alignment: start;
 
                                     Text {
-                                        text: plugin.name;
+                                        text: plugin.folder ? (plugin.expanded ? "▾" : "▸") : "";
                                         color: Theme.text;
-                                        font-size: 12px;
-                                        font-weight: 600;
-                                        overflow: elide;
+                                        font-size: 13px;
+                                        width: 12px;
+                                        horizontal-alignment: center;
                                     }
 
-                                    Text {
-                                        text: plugin.detail;
-                                        color: Theme.muted;
-                                        font-size: 11px;
-                                        overflow: elide;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Text {
+                                            text: plugin.name;
+                                            color: Theme.text;
+                                            font-size: 12px;
+                                            font-weight: plugin.folder ? 700 : 600;
+                                            overflow: elide;
+                                        }
+
+                                        if plugin.detail != "": Text {
+                                            text: plugin.detail;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
                                     }
                                 }
 
-                                pick := TouchArea {
+                                activate := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => {
-                                        root.fx-pick(index);
+                                        if plugin.folder {
+                                            root.fx-folder-toggle(plugin.group-key);
+                                        } else {
+                                            root.fx-pick(plugin.plugin-index);
+                                        }
                                     }
                                 }
                             }

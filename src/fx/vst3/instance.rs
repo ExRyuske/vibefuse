@@ -88,6 +88,8 @@ pub struct Vst3Instance {
     out_bufs: Vec<AudioBusBuffers>,
     param_changes: ComWrapper<ParamChanges>,
     param_changes_ptr: ComPtr<IParameterChanges>,
+    output_param_changes: ComWrapper<ParamChanges>,
+    output_param_changes_ptr: ComPtr<IParameterChanges>,
     changes: rtrb::Consumer<ParamChange>,
     max_frames: usize,
     active: bool,
@@ -206,6 +208,12 @@ pub fn create(module: Arc<Module>, descriptor: &Descriptor) -> Result<Loaded> {
         drop(controller);
         return Err(abort("no parameter queues"));
     };
+    let output_param_changes = ParamChanges::new(parameters.len().max(1));
+    let Some(output_param_changes_ptr) = output_param_changes.to_com_ptr::<IParameterChanges>()
+    else {
+        drop(controller);
+        return Err(abort("no output parameter queues"));
+    };
     let (bridge, changes) = ParamBridge::for_parameters(parameters.len());
     // Before the editor: edits in it go nowhere without a handler.
     let handler = controller.as_ref().map(|c| {
@@ -243,6 +251,8 @@ pub fn create(module: Arc<Module>, descriptor: &Descriptor) -> Result<Loaded> {
             out_bufs: Vec::new(),
             param_changes,
             param_changes_ptr,
+            output_param_changes,
+            output_param_changes_ptr,
             changes,
             max_frames: 0,
             active: false,
@@ -421,6 +431,7 @@ impl AudioProcessor for Vst3Instance {
         }
         // Changes that do not fit wait for the next block, hence the peek.
         self.param_changes.begin_block();
+        self.output_param_changes.begin_block();
         while let Ok(&change) = self.changes.peek() {
             if !self.param_changes.add(change.id, change.value) {
                 break;
@@ -441,7 +452,7 @@ impl AudioProcessor for Vst3Instance {
             inputs: self.in_bufs.as_mut_ptr(),
             outputs: self.out_bufs.as_mut_ptr(),
             inputParameterChanges: input_changes,
-            outputParameterChanges: std::ptr::null_mut(),
+            outputParameterChanges: self.output_param_changes_ptr.as_ptr(),
             inputEvents: std::ptr::null_mut(),
             outputEvents: std::ptr::null_mut(),
             processContext: &mut self.context,
