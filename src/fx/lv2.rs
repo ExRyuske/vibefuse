@@ -19,6 +19,7 @@ const INPUT_PORT: &str = "http://lv2plug.in/ns/lv2core#InputPort";
 const OUTPUT_PORT: &str = "http://lv2plug.in/ns/lv2core#OutputPort";
 const AUDIO_PORT: &str = "http://lv2plug.in/ns/lv2core#AudioPort";
 const CONTROL_PORT: &str = "http://lv2plug.in/ns/lv2core#ControlPort";
+const CONNECTION_OPTIONAL: &str = "http://lv2plug.in/ns/lv2core#connectionOptional";
 const INTEGER: &str = "http://lv2plug.in/ns/lv2core#integer";
 const TOGGLED: &str = "http://lv2plug.in/ns/lv2core#toggled";
 const URID_MAP: &str = "http://lv2plug.in/ns/ext/urid#map";
@@ -336,6 +337,7 @@ struct PortInfo {
     name: String,
     input: bool,
     audio: bool,
+    disconnected: bool,
     minimum: f32,
     maximum: f32,
     default: f32,
@@ -389,6 +391,7 @@ fn inspect_ports(world: &LilvWorld, plugin: PluginPtr) -> Option<Vec<PortInfo>> 
     let output = world.uri(OUTPUT_PORT)?;
     let audio = world.uri(AUDIO_PORT)?;
     let control = world.uri(CONTROL_PORT)?;
+    let optional = world.uri(CONNECTION_OPTIONAL)?;
     let integer = world.uri(INTEGER)?;
     let toggled = world.uri(TOGGLED)?;
     let api = world.api;
@@ -409,9 +412,12 @@ fn inspect_ports(world: &LilvWorld, plugin: PluginPtr) -> Option<Vec<PortInfo>> 
                 (api.port_is_a)(plugin, port, control.ptr),
             )
         };
-        // This host handles scalar controls and audio. MIDI, Atom, CV and
-        // extension-specific ports need host features we do not expose.
-        if is_input == is_output || is_audio == is_control {
+        if is_input == is_output || (is_audio && is_control) {
+            return None;
+        }
+        // LV2 requires an explicit NULL connection for unused optional ports.
+        let disconnected = !is_audio && !is_control;
+        if disconnected && !unsafe { (api.port_has_property)(plugin, port, optional.ptr) } {
             return None;
         }
         // SAFETY: the port name is an owned Lilv node.
@@ -479,6 +485,7 @@ fn inspect_ports(world: &LilvWorld, plugin: PluginPtr) -> Option<Vec<PortInfo>> 
             name,
             input: is_input,
             audio: is_audio,
+            disconnected,
             minimum,
             maximum,
             default,
@@ -568,7 +575,7 @@ impl PluginFormat for Lv2Format {
             .ok_or_else(|| fail("uses port types this host does not support"))?;
         let control_inputs: Vec<PortInfo> = ports
             .iter()
-            .filter(|port| !port.audio && port.input)
+            .filter(|port| !port.disconnected && !port.audio && port.input)
             .cloned()
             .collect();
         let parameters = control_inputs
@@ -869,7 +876,7 @@ impl AudioProcessor for Lv2Instance {
         self.meters = self
             .ports
             .iter()
-            .filter(|port| !port.audio && !port.input)
+            .filter(|port| !port.disconnected && !port.audio && !port.input)
             .map(|port| ControlValue {
                 index: port.index,
                 value: 0.0,
@@ -920,7 +927,9 @@ impl AudioProcessor for Lv2Instance {
         let mut input_index = 0;
         let mut output_index = 0;
         for port in &self.ports {
-            let data = if port.audio && port.input {
+            let data = if port.disconnected {
+                std::ptr::null_mut()
+            } else if port.audio && port.input {
                 let data = self.inputs[input_index].as_mut_ptr().cast();
                 input_index += 1;
                 data
@@ -1052,7 +1061,7 @@ mod tests {
             void (*cleanup)(Handle *);
             const void *(*extension_data)(const char *);
         } Descriptor;
-        typedef struct { float *gain, *in, *out; } Amp;
+        typedef struct { float *gain, *in, *out; int events_disconnected; } Amp;
         static Handle *make(const Descriptor *d, double rate, const char *bundle, const Feature *const *features) {
             (void)d; (void)rate; (void)bundle; (void)features;
             return calloc(1, sizeof(Amp));
@@ -1062,10 +1071,12 @@ mod tests {
             if (port == 0) a->gain = data;
             else if (port == 1) a->in = data;
             else if (port == 2) a->out = data;
+            else if (port == 3) a->events_disconnected = data == NULL;
         }
         static void run(Handle *h, uint32_t n) {
             Amp *a = h;
-            for (uint32_t i = 0; i < n; i++) a->out[i] = a->in[i] * (*a->gain);
+            for (uint32_t i = 0; i < n; i++)
+                a->out[i] = a->events_disconnected ? a->in[i] * (*a->gain) : 0.0f;
         }
         static void cleanup(Handle *h) { free(h); }
         static const Descriptor amp = {
@@ -1106,6 +1117,7 @@ mod tests {
             dir.join("amp.ttl"),
             r#"@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
 @prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
 <http://example.org/amp>
     a lv2:Plugin, lv2:AmplifierPlugin ;
     doap:name "Test LV2 Amplifier" ;
@@ -1127,11 +1139,46 @@ mod tests {
         lv2:index 2 ;
         lv2:symbol "out" ;
         lv2:name "Out"
+    ], [
+        a lv2:InputPort, atom:AtomPort ;
+        lv2:index 3 ;
+        lv2:symbol "events" ;
+        lv2:name "Events" ;
+        lv2:portProperty lv2:connectionOptional ;
+        atom:bufferType atom:Sequence
     ] .
 "#,
         )
         .ok()?;
         Some(dir)
+    }
+
+    #[test]
+    #[ignore = "requires an installed LV2 bundle"]
+    fn installed_lv2_bundle_processes_audio() {
+        let bundle = std::env::var_os("VIBEFUSE_TEST_LV2_BUNDLE").expect("set bundle path");
+        let found = Lv2Format.probe(Path::new(&bundle)).unwrap();
+        assert!(!found.is_empty());
+        for descriptor in &found {
+            println!("Testing {}", descriptor.name);
+            let mut loaded = Lv2Format.instantiate(descriptor, 48_000.0).unwrap();
+            loaded.processor.activate(48_000.0, 1024, 1).unwrap();
+            let mut channels = vec![vec![0.0; 256]];
+            for block in 0..8 {
+                for (i, sample) in channels[0].iter_mut().enumerate() {
+                    *sample = 0.2 * ((block * 256 + i) as f32 * 0.0576).sin();
+                }
+                loaded
+                    .processor
+                    .process(&mut AudioBuffers::new(&mut channels, 256));
+                assert!(
+                    channels[0].iter().all(|s| s.is_finite()),
+                    "{}",
+                    descriptor.name
+                );
+            }
+        }
+        println!("Processed {} plug-ins", found.len());
     }
 
     #[test]

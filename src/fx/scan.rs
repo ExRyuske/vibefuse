@@ -148,6 +148,8 @@ struct CachedFile {
     path: PathBuf,
     /// Seconds since the epoch; 0 when unknown.
     modified: u64,
+    #[serde(default)]
+    probe_version: u32,
     /// Empty for a file that is no plug-in (VST2 folders hold other DLLs).
     plugins: Vec<Descriptor>,
     /// The app died probing it: skipped until it changes.
@@ -159,6 +161,13 @@ struct CachedFile {
 pub type ScanJob = (Box<dyn PluginFormat>, Vec<PathBuf>);
 
 const CACHE_FILE: &str = "plugin-cache.json";
+
+fn probe_version(format: Format) -> u32 {
+    match format {
+        Format::Lv2 => 1,
+        _ => 0,
+    }
+}
 /// Holds the file being probed while a scan runs.
 const MARKER_FILE: &str = "plugin-scan.json";
 
@@ -200,6 +209,7 @@ impl ScanCache {
         let file = CachedFile {
             format,
             modified: modified(&path),
+            probe_version: probe_version(format),
             path: path.clone(),
             plugins: Vec::new(),
             crashed: true,
@@ -230,7 +240,11 @@ impl ScanCache {
                 }
                 let modified = modified(&key.1);
                 let file = match previous.remove(&key) {
-                    Some(cached) if cached.modified == modified && (cached.crashed || !fresh) => {
+                    Some(cached)
+                        if cached.modified == modified
+                            && (cached.crashed
+                                || (!fresh && cached.probe_version == probe_version(format))) =>
+                    {
                         cached
                     }
                     _ => probe(backend.as_ref(), &key.1, modified, marker.as_deref()),
@@ -284,6 +298,7 @@ fn probe(
         format,
         path: path.to_path_buf(),
         modified,
+        probe_version: probe_version(format),
         plugins: backend.probe(path).unwrap_or_default(),
         crashed: false,
     }
