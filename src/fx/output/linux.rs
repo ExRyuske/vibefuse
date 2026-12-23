@@ -21,7 +21,16 @@ use crate::tr;
 
 /// 5.3 ms at 48 kHz. A larger period gives the plug-in chain enough time to
 /// survive normal desktop scheduling jitter without making the path sluggish.
-const BUFFER_FRAMES: usize = 256;
+const DEFAULT_BUFFER_FRAMES: usize = 256;
+
+pub const BUFFER_SIZES: [usize; 6] = [32, 64, 128, 256, 512, 1024];
+
+pub fn buffer_frames(saved: Option<usize>) -> usize {
+    saved
+        .filter(|size| BUFFER_SIZES.contains(size))
+        .unwrap_or(DEFAULT_BUFFER_FRAMES)
+}
+
 const OUTPUT_LATENCY_LIMIT: u64 = 250_000;
 const LATENCY_CHECK_PERIOD: Duration = Duration::from_secs(2);
 const DEFAULT_RATE: u32 = 48_000;
@@ -202,9 +211,9 @@ impl Drop for PaSimple {
     }
 }
 
-#[derive(Default)]
 struct Shared {
     wanted: Option<String>,
+    frames: usize,
     refresh: bool,
     restart: bool,
     outputs: Vec<Output>,
@@ -213,6 +222,7 @@ struct Shared {
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     wanted: None,
+    frames: DEFAULT_BUFFER_FRAMES,
     refresh: false,
     restart: false,
     outputs: Vec::new(),
@@ -239,10 +249,13 @@ fn start_thread() {
 }
 
 /// The sink name to play on, or `None` to stop.
-pub fn set(output: Option<&str>) {
+pub fn set(output: Option<&str>, frames: usize) {
     let mut shared = shared();
-    if shared.wanted.as_deref() != output {
+    let changed = shared.wanted.as_deref() != output || shared.frames != frames;
+    if changed {
         shared.wanted = output.map(str::to_owned);
+        shared.frames = frames;
+        shared.restart = true;
         WAKE.notify_all();
     }
     drop(shared);
@@ -522,7 +535,7 @@ fn run() {
     let mut seen: Option<String> = None;
     let mut listed = false;
     loop {
-        let (wanted, refresh, restart) = {
+        let (wanted, frames, refresh, restart) = {
             let mut shared = shared();
             if listed && !shared.refresh && !shared.restart && shared.wanted == seen {
                 shared = WAKE
@@ -532,6 +545,7 @@ fn run() {
             }
             (
                 shared.wanted.clone(),
+                shared.frames,
                 std::mem::take(&mut shared.refresh),
                 std::mem::take(&mut shared.restart),
             )
@@ -575,7 +589,7 @@ fn run() {
         if running.is_some() || retry.is_some_and(|at| Instant::now() < at) {
             continue;
         }
-        let status = match Running::start(&sink) {
+        let status = match Running::start(&sink, frames) {
             Ok(started) => {
                 let rate = f64::from(started.rate);
                 running = Some(started);
@@ -610,7 +624,7 @@ struct Running {
 }
 
 impl Running {
-    fn start(sink: &str) -> Result<Self, String> {
+    fn start(sink: &str, frames: usize) -> Result<Self, String> {
         let api = PulseApi::get()?;
         let sinks = list_sinks()?;
         if !sinks.iter().any(|s| s.id == sink) {
@@ -629,7 +643,7 @@ impl Running {
             rate,
             channels: 2,
         };
-        let in_frag = (BUFFER_FRAMES * in_channels * size_of::<f32>()) as u32;
+        let in_frag = (frames * in_channels * size_of::<f32>()) as u32;
         let in_attr = PaBufferAttr {
             maxlength: in_frag * 4,
             tlength: u32::MAX,
@@ -637,7 +651,7 @@ impl Running {
             minreq: u32::MAX,
             fragsize: in_frag,
         };
-        let out_block = (BUFFER_FRAMES * 2 * size_of::<f32>()) as u32;
+        let out_block = (frames * 2 * size_of::<f32>()) as u32;
         let out_attr = PaBufferAttr {
             maxlength: out_block * 8,
             tlength: out_block * 4,
@@ -669,7 +683,7 @@ impl Running {
         let worker = thread::Builder::new()
             .name("vibefuse-effects-audio".into())
             .spawn(move || {
-                audio_loop(record, playback, rate, in_channels, &stop_flag);
+                audio_loop(record, playback, rate, in_channels, frames, &stop_flag);
                 alive_flag.store(false, Ordering::Relaxed);
             })
             .map_err(|e| format!("effects audio thread: {e}"))?;
@@ -712,10 +726,11 @@ fn audio_loop(
     playback: PaSimple,
     rate: u32,
     in_channels: usize,
+    frames: usize,
     stop: &AtomicBool,
 ) {
-    let mut in_buf = vec![0.0f32; BUFFER_FRAMES * in_channels];
-    let mut out_buf = vec![0.0f32; BUFFER_FRAMES * 2];
+    let mut in_buf = vec![0.0f32; frames * in_channels];
+    let mut out_buf = vec![0.0f32; frames * 2];
     let in_bytes = in_buf.len() * size_of::<f32>();
     let out_bytes = out_buf.len() * size_of::<f32>();
     let mut error: c_int = 0;
@@ -731,7 +746,7 @@ fn audio_loop(
             break;
         }
         let processed = rack::process_with(
-            BUFFER_FRAMES,
+            frames,
             rate_f64,
             |i| in_buf[i * in_channels],
             |i, sample| {
@@ -740,7 +755,7 @@ fn audio_loop(
             },
         );
         if !processed {
-            for i in 0..BUFFER_FRAMES {
+            for i in 0..frames {
                 let dry = in_buf[i * in_channels];
                 out_buf[i * 2] = dry;
                 out_buf[i * 2 + 1] = dry;

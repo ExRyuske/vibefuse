@@ -377,10 +377,17 @@ impl Effects {
             state,
             mut processor,
         } = loaded;
+        let saved_state = state
+            .as_ref()
+            .zip(hex::decode(&entry.state))
+            .filter(|(_, bytes)| !bytes.is_empty());
+        // LSP VST3 reads the sample rate while restoring its component state.
+        let started = entry.format == Format::Vst3 && saved_state.is_some();
+        if started {
+            processor.activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS)?;
+        }
         // The state first, then the parameters it may not cover.
-        if let (Some(state), Some(bytes)) = (&state, hex::decode(&entry.state))
-            && !bytes.is_empty()
-        {
+        if let Some((state, bytes)) = saved_state {
             state.restore(&bytes);
         }
         if let Some(formatter) = &formatter {
@@ -397,7 +404,9 @@ impl Effects {
                 }
             }
         }
-        processor.activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS)?;
+        if !started {
+            processor.activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS)?;
+        }
         slot.plugin = Some(Plugin {
             parameters,
             values,
@@ -796,11 +805,16 @@ mod tests {
         let installed = effects.installed().to_vec();
         assert!(!installed.is_empty());
         let mut report = Vec::new();
+        let filter = std::env::var("VIBEFUSE_TEST_PLUGIN").unwrap_or_default();
         for descriptor in &installed {
+            let label = format!("{} ({})", descriptor.name, descriptor.format.label());
+            if !label.contains(&filter) && !descriptor.vendor.contains(&filter) {
+                continue;
+            }
+            eprintln!("Loading {label}");
             effects.load(&[]);
             effects.set_enabled(true);
             let index = effects.add(descriptor);
-            let label = format!("{} ({})", descriptor.name, descriptor.format.label());
             if let Some(error) = &effects.slots()[index].error {
                 report.push(format!("{label}: {error}"));
                 continue;
@@ -821,11 +835,21 @@ mod tests {
                 assert!(samples.iter().all(|s| s.is_finite()), "{label}");
                 peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
             }
-            let saved = effects.entries();
+            let saved = effects.export();
+            let saved = Effects::parse(&saved).unwrap();
             effects.load(&saved);
             assert!(
                 effects.slots()[0].error.is_none(),
                 "{label}: did not reload"
+            );
+            let mut restored = [0.1; 256];
+            assert!(
+                rack::process(&mut restored, 48_000.0),
+                "{label}: did not run after reload"
+            );
+            assert!(
+                restored.iter().all(|s| s.is_finite()),
+                "{label}: non-finite output after reload"
             );
             report.push(format!(
                 "{label}: {} parameters, peak {peak:.3}, state {} bytes",
@@ -835,6 +859,10 @@ mod tests {
         }
         effects.set_enabled(false);
         effects.clear();
+        assert!(
+            !report.is_empty(),
+            "no installed plug-ins matched {filter:?}"
+        );
         println!("{}", report.join("\n"));
     }
 

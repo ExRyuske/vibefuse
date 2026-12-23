@@ -31,8 +31,30 @@ pub fn sample_rate(serial: &str) -> Option<SampleRate> {
 
 /// Switches PipeWire's clock rate via `pw-metadata`.
 pub fn set_sample_rate(rate: u32) -> Result<(), String> {
+    set_pw_metadata("clock.force-rate", rate)
+}
+
+pub(crate) const QUANTUM_SIZES: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
+
+pub(crate) fn pipewire_quantum() -> Option<(u32, u32)> {
+    let text = query_pw_metadata()?;
+    Some((
+        metadata_number(&text, "clock.quantum")?,
+        metadata_number(&text, "clock.force-quantum")?,
+    ))
+}
+
+pub(crate) fn set_pipewire_quantum(frames: u32) -> Result<(), String> {
+    set_pw_metadata("clock.force-quantum", frames)?;
+    if pipewire_quantum().is_none_or(|(_, forced)| forced != frames) {
+        return Err(crate::tr!("PipeWire did not confirm the new quantum."));
+    }
+    Ok(())
+}
+
+fn set_pw_metadata(key: &str, value: u32) -> Result<(), String> {
     let output = Command::new("pw-metadata")
-        .args(["-n", "settings", "0", "clock.force-rate", &rate.to_string()])
+        .args(["-n", "settings", "0", key, &value.to_string()])
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -164,6 +186,10 @@ fn snap_rate(freq: f64) -> u32 {
 }
 
 fn query_pw_metadata_rate() -> Option<u32> {
+    parse_pw_metadata_rate(&query_pw_metadata()?)
+}
+
+fn query_pw_metadata() -> Option<String> {
     let output = Command::new("pw-metadata")
         .args(["-n", "settings", "0"])
         .stdin(Stdio::null())
@@ -173,7 +199,14 @@ fn query_pw_metadata_rate() -> Option<u32> {
     if !output.status.success() {
         return None;
     }
-    parse_pw_metadata_rate(&String::from_utf8_lossy(&output.stdout))
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn metadata_number(text: &str, key: &str) -> Option<u32> {
+    text.lines()
+        .filter_map(|line| metadata_value(line, key))
+        .filter_map(|value| value.parse().ok())
+        .next_back()
 }
 
 /// Extracts `clock.force-rate` (if > 0) or `clock.rate` from `pw-metadata` output.
@@ -305,6 +338,16 @@ Playback:
         let (current, available) = parse_alsa_stream0(sample);
         assert_eq!(current, None);
         assert_eq!(available, vec![44_100, 48_000]);
+    }
+
+    #[test]
+    fn reads_the_configured_and_forced_quantum_separately() {
+        let text = "update: id:0 key:'clock.quantum' value:'1024' type:''\n\
+                    update: id:0 key:'clock.min-quantum' value:'256' type:''\n\
+                    update: id:0 key:'clock.force-quantum' value:'0' type:''";
+        assert_eq!(metadata_number(text, "clock.quantum"), Some(1024));
+        assert_eq!(metadata_number(text, "clock.force-quantum"), Some(0));
+        assert_eq!(metadata_number(text, "clock.max-quantum"), None);
     }
 
     #[test]

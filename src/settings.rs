@@ -53,6 +53,8 @@ pub struct EffectsSettings {
     /// it is not connected.
     pub output: Option<String>,
     pub output_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_frames: Option<usize>,
 }
 
 /// The accent color of the window.

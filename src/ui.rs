@@ -464,6 +464,18 @@ fn parse_number(text: &str) -> f32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn handler_refresh_pipewire_quantum() {
+    with(|c| {
+        c.pipewire_quantum = if c.demo {
+            None
+        } else {
+            crate::device::linux_audio::pipewire_quantum()
+        };
+        c.push();
+    });
+}
+
 /// Wires a freshly created window to the controller.
 fn connect(app: &App) {
     app.global::<Numbers>().on_parse(|text| parse_number(&text));
@@ -473,6 +485,34 @@ fn connect(app: &App) {
         app.set_sources(ModelRc::from(sources));
     }
     app.set_version(env!("CARGO_PKG_VERSION").into());
+    #[cfg(target_os = "linux")]
+    {
+        app.set_linux_audio(true);
+        app.on_refresh_pipewire_quantum(handler_refresh_pipewire_quantum);
+        app.on_pipewire_quantum_selected(|index| {
+            with(|c| c.pick_pipewire_quantum(index));
+        });
+        app.on_fx_buffer_selected(|index| {
+            with(|c| {
+                let frames = if index == 0 {
+                    None
+                } else if let Some(&frames) = index
+                    .checked_sub(1)
+                    .and_then(index_of)
+                    .and_then(|i| fx::output::BUFFER_SIZES.get(i))
+                {
+                    Some(frames)
+                } else {
+                    return;
+                };
+                if c.settings.effects.buffer_frames != frames {
+                    c.settings.effects.buffer_frames = frames;
+                    c.schedule_save();
+                    c.push();
+                }
+            });
+        });
+    }
     app.window().on_close_requested(|| {
         close_window();
         slint::CloseRequestResponse::HideWindow
@@ -950,6 +990,8 @@ struct Controller {
     accent_hex_valid: bool,
     asio: Option<Asio>,
     asio_sizes: Vec<u32>,
+    #[cfg(target_os = "linux")]
+    pipewire_quantum: Option<(u32, u32)>,
     effects: Effects,
     /// The plug-in whose parameters the effects page shows.
     fx_selected: Option<usize>,
@@ -1079,6 +1121,8 @@ impl Controller {
             accent_hex_valid: true,
             asio: None,
             asio_sizes: Vec::new(),
+            #[cfg(target_os = "linux")]
+            pipewire_quantum: None,
             effects: Effects::new(),
             fx_selected: None,
             fx_adding: false,
@@ -1771,6 +1815,23 @@ impl Controller {
         self.push_sources();
         self.push_meters();
 
+        #[cfg(target_os = "linux")]
+        {
+            let mut sizes = vec![SharedString::from(tr!(
+                "Default ({})",
+                fx::output::buffer_frames(None)
+            ))];
+            sizes.extend(fx::output::BUFFER_SIZES.map(|size| SharedString::from(size.to_string())));
+            if app.get_fx_buffer_sizes().iter().ne(sizes.iter().cloned()) {
+                app.set_fx_buffer_sizes(ModelRc::new(VecModel::from(sizes)));
+            }
+            let index = fx::output::BUFFER_SIZES
+                .iter()
+                .position(|&size| Some(size) == self.settings.effects.buffer_frames);
+            app.set_fx_buffer_index(index.map_or(0, |i| i as i32 + 1));
+            self.push_pipewire_quantum(&app);
+        }
+
         app.set_asio(self.asio.is_some());
         if let Some(asio) = &self.asio {
             if asio.sizes != self.asio_sizes {
@@ -1822,6 +1883,68 @@ const FX_OUTPUT_TICKS: u32 = 10;
 
 /// The effects on Input 1.
 impl Controller {
+    #[cfg(target_os = "linux")]
+    fn push_pipewire_quantum(&self, app: &App) {
+        use crate::device::linux_audio::QUANTUM_SIZES;
+
+        let mut sizes = Vec::<SharedString>::new();
+        let mut index = -1;
+        let status = if let Some((configured, forced)) = self.pipewire_quantum {
+            sizes.push(tr!("Default").into());
+            sizes.extend(QUANTUM_SIZES.map(|size| size.to_string().into()));
+            index = if forced == 0 {
+                0
+            } else if let Some(i) = QUANTUM_SIZES.iter().position(|&size| size == forced) {
+                i as i32 + 1
+            } else {
+                sizes.push(forced.to_string().into());
+                sizes.len() as i32 - 1
+            };
+            tr!("Configured default: {} samples.", configured)
+        } else {
+            tr!("PipeWire settings are unavailable.")
+        };
+        if app
+            .get_pipewire_quantum_sizes()
+            .iter()
+            .ne(sizes.iter().cloned())
+        {
+            app.set_pipewire_quantum_sizes(ModelRc::new(VecModel::from(sizes)));
+        }
+        app.set_pipewire_quantum_index(index);
+        app.set_pipewire_quantum_status(status.into());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pick_pipewire_quantum(&mut self, index: i32) {
+        use crate::device::linux_audio::{QUANTUM_SIZES, pipewire_quantum, set_pipewire_quantum};
+
+        let Some((_, forced)) = self.pipewire_quantum else {
+            return;
+        };
+        if self.demo {
+            return;
+        }
+        let frames = if index == 0 {
+            0
+        } else if let Some(&frames) = index
+            .checked_sub(1)
+            .and_then(index_of)
+            .and_then(|i| QUANTUM_SIZES.get(i))
+        {
+            frames
+        } else {
+            return;
+        };
+        if frames != forced {
+            if let Err(error) = set_pipewire_quantum(frames) {
+                self.notify(tr!("Could not set the PipeWire quantum: {}", error));
+            }
+            self.pipewire_quantum = pipewire_quantum();
+            self.push();
+        }
+    }
+
     fn effects_needed_at_start(&self) -> bool {
         let saved = &self.settings.effects;
         saved.enabled && saved.chain.iter().any(|entry| !entry.bypassed)
@@ -1876,6 +1999,12 @@ impl Controller {
     fn sync_effects(&mut self) {
         let running = self.effects.active() && self.status == STATUS_CONNECTED && !self.demo;
         let output = self.settings.effects.output.as_deref().filter(|_| running);
+        #[cfg(target_os = "linux")]
+        fx::output::set(
+            output,
+            fx::output::buffer_frames(self.settings.effects.buffer_frames),
+        );
+        #[cfg(windows)]
         fx::output::set(output);
         if !self.demo {
             self.pull_fx_output();
@@ -2722,6 +2851,44 @@ mod tests {
             theme.get_accent(),
             slint::Color::from_rgb_u8(0xff, 0xee, 0x00)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn effects_buffer_is_selectable_and_saved() {
+        let (app, _) = setup();
+        app.set_settings_open(true);
+        assert!(control(&app, "Effects buffer size").is_some());
+        assert_eq!(app.get_fx_buffer_sizes().row_count(), 7);
+        assert_eq!(app.get_fx_buffer_index(), 0);
+        app.invoke_fx_buffer_selected(3);
+        assert_eq!(app.get_fx_buffer_index(), 3);
+        app.invoke_fx_buffer_selected(-1);
+        let saved = with(|c| serde_json::to_string(&c.settings.effects).unwrap()).unwrap();
+        let restored: crate::settings::EffectsSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.buffer_frames, Some(128));
+        app.invoke_fx_buffer_selected(0);
+        assert_eq!(app.get_fx_buffer_index(), 0);
+        assert_eq!(with(|c| c.settings.effects.buffer_frames), Some(None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_setting_distinguishes_default_from_override() {
+        let (app, _) = setup();
+        app.set_settings_open(true);
+        with(|c| {
+            c.pipewire_quantum = Some((1024, 128));
+            c.push();
+        });
+        assert!(control(&app, "PipeWire system quantum").is_some());
+        assert_eq!(app.get_pipewire_quantum_index(), 3);
+        assert!(app.get_pipewire_quantum_status().contains("1024"));
+        with(|c| {
+            c.pipewire_quantum = Some((1024, 0));
+            c.push();
+        });
+        assert_eq!(app.get_pipewire_quantum_index(), 0);
     }
 
     #[test]

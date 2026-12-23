@@ -1944,6 +1944,12 @@ export component App inherits Window {
     in property <string> firmware-text;
     in property <bool> firmware-update;
     in property <bool> firmware-busy;
+    in property <bool> linux-audio;
+    in property <[string]> pipewire-quantum-sizes;
+    in property <int> pipewire-quantum-index: -1;
+    in property <string> pipewire-quantum-status;
+    in property <[string]> fx-buffer-sizes;
+    in property <int> fx-buffer-index: -1;
     in property <bool> asio;
     in property <[string]> asio-sizes;
     in property <int> asio-index: -1;
@@ -2003,6 +2009,15 @@ export component App inherits Window {
     callback open-firmware-page();
     callback check-app-update();
     callback open-app-update-page();
+    callback refresh-pipewire-quantum();
+    callback pipewire-quantum-selected(int);
+    callback fx-buffer-selected(int);
+
+    changed settings-open => {
+        if self.settings-open && self.linux-audio {
+            self.refresh-pipewire-quantum();
+        }
+    }
     callback asio-size-selected(int);
     callback toggle-asio-safe();
     callback toggle-autostart();
@@ -2218,6 +2233,42 @@ export component App inherits Window {
                             enabled: !root.firmware-busy;
                             clicked => {
                                 root.check-firmware();
+                            }
+                        }
+                    }
+                }
+
+                if root.linux-audio: Divider { }
+
+                if root.linux-audio: SettingRow {
+                    title: @tr("PipeWire system quantum");
+                    detail: @tr("Affects all audio apps until PipeWire restarts.") + " " + root.pipewire-quantum-status;
+
+                    if root.pipewire-quantum-sizes.length > 0: VerticalLayout {
+                        alignment: center;
+                        Choice {
+                            label: @tr("PipeWire system quantum");
+                            options: root.pipewire-quantum-sizes;
+                            index: root.pipewire-quantum-index;
+                            selected(index) => {
+                                root.pipewire-quantum-selected(index);
+                            }
+                        }
+                    }
+                }
+
+                if root.linux-audio: SettingRow {
+                    title: @tr("Effects buffer size");
+                    detail: @tr("In samples. Applies only to VibeFuse effects, not to the system audio buffer.");
+
+                    VerticalLayout {
+                        alignment: center;
+                        Choice {
+                            label: @tr("Effects buffer size");
+                            options: root.fx-buffer-sizes;
+                            index: root.fx-buffer-index;
+                            selected(index) => {
+                                root.fx-buffer-selected(index);
                             }
                         }
                     }

@@ -225,6 +225,36 @@ msgstr "Проверить"
 msgid "Checking…"
 msgstr "Проверяю…"
 
+msgid "PipeWire system quantum"
+msgstr "Системный квант PipeWire"
+
+msgid "Affects all audio apps until PipeWire restarts."
+msgstr "Меняет буфер для всех аудиоприложений до перезапуска PipeWire."
+
+msgid "Default"
+msgstr "По умолчанию"
+
+msgid "Default ({})"
+msgstr "По умолчанию ({})"
+
+msgid "Configured default: {} samples."
+msgstr "По умолчанию в системе: {} сэмплов."
+
+msgid "PipeWire settings are unavailable."
+msgstr "Настройки PipeWire недоступны."
+
+msgid "PipeWire did not confirm the new quantum."
+msgstr "PipeWire не подтвердил новый квант."
+
+msgid "Could not set the PipeWire quantum: {}"
+msgstr "Не удалось изменить квант PipeWire: {}"
+
+msgid "Effects buffer size"
+msgstr "Размер буфера эффектов"
+
+msgid "In samples. Applies only to VibeFuse effects, not to the system audio buffer."
+msgstr "В сэмплах. Меняет буфер эффектов VibeFuse, но не системный аудиобуфер."
+
 msgid "ASIO buffer size"
 msgstr "Буфер ASIO"
 

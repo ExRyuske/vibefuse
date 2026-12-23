@@ -9,7 +9,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{outputs, refresh, restart, set, status, tick};
+pub use linux::{BUFFER_SIZES, buffer_frames, outputs, refresh, restart, set, status, tick};
 
 #[cfg(windows)]
 mod windows;

@@ -42,7 +42,12 @@ The effects add the delay a plug-in reports (a limiter's lookahead, say), and th
 keeps a small playback reserve to protect against desktop scheduling jitter:
 
 - **Linux.** The output is any PipeWire / PulseAudio sink (via `pipewire-pulse` or PulseAudio).
-  The effects run in blocks of 256 samples (5.3 ms at 48 kHz). A stalled or unhealthy stream
+  The effects default to blocks of 256 samples (5.3 ms at 48 kHz). Change this in
+  Settings → Effects buffer size. Smaller blocks may give lower latency, but with less
+  headroom against dropouts. The separate **PipeWire system quantum** setting affects all
+  audio apps until PipeWire restarts. **Default** clears that override. Installing or updating
+  VibeFuse does not change PipeWire configuration or PulseAudio server buffer limits.
+  A stalled or unhealthy stream
   is reopened automatically. Plug-in windows open via X11 / XWayland when `DISPLAY` is available.
 - **Windows.** The output is a pair of outputs of Arturia's ASIO driver, at the buffer size
   set in Settings. Out 3/4 come back in the mixer as Virtual 3/4. While the effects are on,
