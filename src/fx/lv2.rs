@@ -1030,3 +1030,140 @@ impl ParamFormatter for Formatter {
         crate::fx::graph::leading_number(text).map(|value| port.normalize(value as f32))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fx::graph::AudioBuffers;
+
+    const PLUGIN_C: &str = r#"
+        #include <stdlib.h>
+        #include <stdint.h>
+        #include <string.h>
+        typedef void Handle;
+        typedef struct { const char *URI; } Feature;
+        typedef struct Descriptor {
+            const char *URI;
+            Handle *(*instantiate)(const struct Descriptor *, double, const char *, const Feature *const *);
+            void (*connect_port)(Handle *, uint32_t, void *);
+            void (*activate)(Handle *);
+            void (*run)(Handle *, uint32_t);
+            void (*deactivate)(Handle *);
+            void (*cleanup)(Handle *);
+            const void *(*extension_data)(const char *);
+        } Descriptor;
+        typedef struct { float *gain, *in, *out; } Amp;
+        static Handle *make(const Descriptor *d, double rate, const char *bundle, const Feature *const *features) {
+            (void)d; (void)rate; (void)bundle; (void)features;
+            return calloc(1, sizeof(Amp));
+        }
+        static void connect(Handle *h, uint32_t port, void *data) {
+            Amp *a = h;
+            if (port == 0) a->gain = data;
+            else if (port == 1) a->in = data;
+            else if (port == 2) a->out = data;
+        }
+        static void run(Handle *h, uint32_t n) {
+            Amp *a = h;
+            for (uint32_t i = 0; i < n; i++) a->out[i] = a->in[i] * (*a->gain);
+        }
+        static void cleanup(Handle *h) { free(h); }
+        static const Descriptor amp = {
+            "http://example.org/amp", make, connect, 0, run, 0, cleanup, 0
+        };
+        __attribute__((visibility("default")))
+        const Descriptor *lv2_descriptor(uint32_t index) { return index == 0 ? &amp : 0; }
+    "#;
+
+    fn build_bundle(name: &str) -> Option<std::path::PathBuf> {
+        LilvApi::get().ok()?;
+        let dir = std::env::temp_dir().join(format!("vibefuse-test-lv2-{name}.lv2"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let source = dir.join("amp.c");
+        let library = dir.join("amp.so");
+        std::fs::write(&source, PLUGIN_C).ok()?;
+        let built = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .status()
+            .ok()?;
+        if !built.success() {
+            return None;
+        }
+        std::fs::write(
+            dir.join("manifest.ttl"),
+            r#"@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<http://example.org/amp> a lv2:Plugin ;
+    lv2:binary <amp.so> ;
+    rdfs:seeAlso <amp.ttl> .
+"#,
+        )
+        .ok()?;
+        std::fs::write(
+            dir.join("amp.ttl"),
+            r#"@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<http://example.org/amp>
+    a lv2:Plugin, lv2:AmplifierPlugin ;
+    doap:name "Test LV2 Amplifier" ;
+    lv2:port [
+        a lv2:InputPort, lv2:ControlPort ;
+        lv2:index 0 ;
+        lv2:symbol "gain" ;
+        lv2:name "Gain" ;
+        lv2:default 1.0 ;
+        lv2:minimum 0.0 ;
+        lv2:maximum 4.0
+    ], [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 1 ;
+        lv2:symbol "in" ;
+        lv2:name "In"
+    ], [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 2 ;
+        lv2:symbol "out" ;
+        lv2:name "Out"
+    ] .
+"#,
+        )
+        .ok()?;
+        Some(dir)
+    }
+
+    #[test]
+    fn a_lv2_amplifier_runs_with_its_gain() {
+        let Some(bundle) = build_bundle("unit") else {
+            eprintln!("no C compiler or Lilv: skipped");
+            return;
+        };
+        let found = Lv2Format.probe(&bundle).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Test LV2 Amplifier");
+        assert_eq!(found[0].uid, "http://example.org/amp");
+        assert!(!found[0].is_instrument);
+        let mut loaded = Lv2Format.instantiate(&found[0], 48_000.0).unwrap();
+        assert_eq!(loaded.parameters.len(), 1);
+        assert_eq!(loaded.parameters[0].title, "Gain");
+        assert_eq!(loaded.values, [0.25], "1.0 in 0..4");
+        assert_eq!(
+            loaded.formatter.as_ref().unwrap().text(0, 0.25).as_deref(),
+            Some("1.00")
+        );
+        loaded.processor.activate(48_000.0, 64, 1).unwrap();
+        let mut channels = vec![vec![0.5; 64]];
+        loaded
+            .processor
+            .process(&mut AudioBuffers::new(&mut channels, 64));
+        assert!((channels[0][0] - 0.5).abs() < 1e-6);
+        loaded.bridge.send(ParamChange { id: 0, value: 0.75 });
+        loaded
+            .processor
+            .process(&mut AudioBuffers::new(&mut channels, 64));
+        assert!((channels[0][0] - 1.5).abs() < 1e-6, "gain 3");
+        let _ = std::fs::remove_dir_all(bundle);
+    }
+}

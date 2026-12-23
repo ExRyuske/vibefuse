@@ -769,7 +769,9 @@ fn connect(app: &App) {
         with(|c| {
             let folder = folder.to_string();
             let key = fx_library_vendor_key(&folder);
-            if !c.fx_library_expanded.remove(&key) {
+            if c.fx_search_expanded.remove(&key) {
+                c.fx_library_expanded.remove(&key);
+            } else if !c.fx_library_expanded.remove(&key) {
                 c.fx_library_expanded.insert(key);
             }
             c.push();
@@ -960,6 +962,8 @@ struct Controller {
     fx_search: String,
     /// Groups the user opened in the plug-in picker.
     fx_library_expanded: HashSet<String>,
+    /// Groups the search opened that the user has not closed.
+    fx_search_expanded: HashSet<String>,
     /// Said above that list, e.g. while scanning.
     fx_library_text: String,
     /// Parameter ids of the rows the page shows.
@@ -1082,6 +1086,7 @@ impl Controller {
             fx_library_visible: Vec::new(),
             fx_search: String::new(),
             fx_library_expanded: HashSet::new(),
+            fx_search_expanded: HashSet::new(),
             fx_library_text: String::new(),
             fx_param_ids: Vec::new(),
             fx_loaded: false,
@@ -2042,18 +2047,15 @@ impl Controller {
         while start < self.fx_library_visible.len() {
             let first = &self.fx_library_visible[start];
             let vendor_key = fx_library_vendor_key(&first.vendor);
-            let folder_name = if first.vendor.trim().is_empty() {
-                tr!("Other")
-            } else {
-                first.vendor.trim().to_owned()
-            };
+            let folder_name = fx_folder_name(&first.vendor);
             let mut end = start + 1;
             while end < self.fx_library_visible.len()
                 && fx_library_vendor_key(&self.fx_library_visible[end].vendor) == vendor_key
             {
                 end += 1;
             }
-            let expanded = self.fx_library_expanded.contains(&vendor_key);
+            let expanded = self.fx_library_expanded.contains(&vendor_key)
+                || self.fx_search_expanded.contains(&vendor_key);
             library.push(FxPlugin {
                 name: folder_name.into(),
                 detail: String::new().into(),
@@ -2192,6 +2194,9 @@ impl Controller {
                 query.is_empty()
                     || plugin.name.to_lowercase().contains(&query)
                     || plugin.vendor.to_lowercase().contains(&query)
+                    || fx_folder_name(&plugin.vendor)
+                        .to_lowercase()
+                        .contains(&query)
                     || plugin.format.label().to_lowercase().contains(&query)
             })
             .cloned()
@@ -2206,13 +2211,14 @@ impl Controller {
                 .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 .then(a.format.label().cmp(b.format.label()))
         });
-        if !query.is_empty() {
-            self.fx_library_expanded.extend(
-                self.fx_library_visible
-                    .iter()
-                    .map(|plugin| fx_library_vendor_key(&plugin.vendor)),
-            );
-        }
+        self.fx_search_expanded = if query.is_empty() {
+            HashSet::new()
+        } else {
+            self.fx_library_visible
+                .iter()
+                .map(|plugin| fx_library_vendor_key(&plugin.vendor))
+                .collect()
+        };
     }
 
     fn pick_effect(&mut self, row: i32) {
@@ -2287,6 +2293,14 @@ impl Controller {
 
 fn fx_library_vendor_key(vendor: &str) -> String {
     vendor.trim().to_lowercase()
+}
+
+fn fx_folder_name(vendor: &str) -> String {
+    if vendor.trim().is_empty() {
+        tr!("Other").to_string()
+    } else {
+        vendor.trim().to_owned()
+    }
 }
 
 fn fx_row(param: &fx::Param) -> FxParam {
