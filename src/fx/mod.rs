@@ -365,8 +365,12 @@ impl Effects {
 
     /// Instantiates, restores and activates the slot's plug-in.
     fn make(&self, slot: &mut Slot) -> Result<Insert> {
+        let loaded = slot.entry.descriptor().instantiate(self.rate)?;
+        self.finish_make(slot, loaded)
+    }
+
+    fn finish_make(&self, slot: &mut Slot, loaded: Loaded) -> Result<Insert> {
         let entry = &slot.entry;
-        let loaded = entry.descriptor().instantiate(self.rate)?;
         let Loaded {
             parameters,
             mut values,
@@ -377,36 +381,35 @@ impl Effects {
             state,
             mut processor,
         } = loaded;
+        // Prepare buses and sample rate while inactive, then restore state,
+        // then activate and start processing (as VST3/VST2 require).
+        processor.prepare(self.rate, rack::MAX_BLOCK, rack::CHANNELS)?;
         let saved_state = state
             .as_ref()
             .zip(hex::decode(&entry.state))
             .filter(|(_, bytes)| !bytes.is_empty());
-        // LSP VST3 reads the sample rate while restoring its component state.
-        let started = entry.format == Format::Vst3 && saved_state.is_some();
-        if started {
-            processor.activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS)?;
-        }
-        // The state first, then the parameters it may not cover.
+        let mut restored = false;
         if let Some((state, bytes)) = saved_state {
-            state.restore(&bytes);
+            restored = state.restore(&bytes);
         }
         if let Some(formatter) = &formatter {
             for (value, info) in values.iter_mut().zip(&parameters) {
                 *value = formatter.get(info.id).unwrap_or(*value);
             }
         }
-        for &(id, value) in &entry.params {
-            if let Some(index) = parameters.iter().position(|p| p.id == id && !p.read_only) {
-                values[index] = value;
-                bridge.send(ParamChange { id, value });
-                if let Some(formatter) = &formatter {
-                    formatter.set(id, value);
+        // Only replay saved parameters when no full plug-in state was restored.
+        if !restored {
+            for &(id, value) in &entry.params {
+                if let Some(index) = parameters.iter().position(|p| p.id == id && !p.read_only) {
+                    values[index] = value;
+                    bridge.send(ParamChange { id, value });
+                    if let Some(formatter) = &formatter {
+                        formatter.set(id, value);
+                    }
                 }
             }
         }
-        if !started {
-            processor.activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS)?;
-        }
+        processor.activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS)?;
         slot.plugin = Some(Plugin {
             parameters,
             values,
@@ -416,12 +419,7 @@ impl Effects {
             notifications,
             state,
         });
-        Ok(Insert {
-            id: slot.id,
-            processor,
-            bypassed: entry.bypassed,
-            active: true,
-        })
+        Ok(Insert::new(slot.id, processor, entry.bypassed, true))
     }
 
     pub fn remove(&mut self, index: usize) {
@@ -529,15 +527,41 @@ impl Effects {
         if !restart.is_empty() {
             let mut rack = rack::lock();
             for insert in rack.inserts.iter_mut().filter(|i| restart.contains(&i.id)) {
+                insert.reset_fault_state();
                 insert.processor.deactivate();
                 let started = insert
                     .processor
                     .activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS);
                 insert.active = started.is_ok();
-                if let (Err(error), Some(slot)) =
-                    (started, self.slots.iter_mut().find(|s| s.id == insert.id))
-                {
-                    slot.error = Some(error);
+                if let Some(slot) = self.slots.iter_mut().find(|s| s.id == insert.id) {
+                    slot.error = started.err();
+                }
+            }
+        }
+        if rack::has_fault() {
+            let mut rack = rack::lock();
+            for insert in &mut rack.inserts {
+                if !insert.needs_reset() {
+                    continue;
+                }
+                if insert.can_auto_reset() {
+                    insert.mark_auto_reset();
+                    insert.processor.deactivate();
+                    let started =
+                        insert
+                            .processor
+                            .activate(self.rate, rack::MAX_BLOCK, rack::CHANNELS);
+                    insert.active = started.is_ok();
+                    if let Some(slot) = self.slots.iter_mut().find(|s| s.id == insert.id) {
+                        slot.error = started.err();
+                    }
+                } else {
+                    insert.active = false;
+                    insert.processor.deactivate();
+                    if let Some(slot) = self.slots.iter_mut().find(|s| s.id == insert.id) {
+                        let name = slot.entry.name.as_str();
+                        slot.error = Some(format!("{name}: produced invalid audio (NaN/Inf)"));
+                    }
                 }
             }
         }
@@ -631,7 +655,14 @@ impl Effects {
                         .iter()
                         .zip(&plugin.values)
                         .filter(|(info, _)| !info.read_only)
-                        .map(|(info, &value)| (info.id, value))
+                        .map(|(info, &value)| {
+                            let value = plugin
+                                .formatter
+                                .as_ref()
+                                .and_then(|f| f.get(info.id))
+                                .unwrap_or(value);
+                            (info.id, value)
+                        })
                         .collect();
                     if let Some(state) = plugin.state.as_ref().and_then(|s| s.save()) {
                         entry.state = hex::encode(&state);
@@ -954,5 +985,207 @@ mod tests {
 
         effects.shift(1, -1);
         assert_eq!(names(&effects), ["D", "B", "C", "A"]);
+    }
+
+    #[test]
+    fn finish_make_prepares_before_state_restore_and_activates_after() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let param_value = Rc::new(RefCell::new(0.25f64));
+
+        struct RecordingProcessor {
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl graph::AudioProcessor for RecordingProcessor {
+            fn prepare(&mut self, _: f64, _: usize, _: usize) -> Result<()> {
+                self.log.lock().unwrap().push("prepare");
+                Ok(())
+            }
+            fn activate(&mut self, _: f64, _: usize, _: usize) -> Result<()> {
+                self.log.lock().unwrap().push("activate");
+                Ok(())
+            }
+            fn process(&mut self, _: &mut graph::AudioBuffers<'_>) {}
+        }
+
+        struct RecordingState {
+            log: Arc<Mutex<Vec<&'static str>>>,
+            ok: bool,
+            param_value: Rc<RefCell<f64>>,
+        }
+        impl graph::PluginState for RecordingState {
+            fn save(&self) -> Option<Vec<u8>> {
+                None
+            }
+            fn restore(&self, _: &[u8]) -> bool {
+                self.log.lock().unwrap().push("restore");
+                if self.ok {
+                    *self.param_value.borrow_mut() = 0.75;
+                }
+                self.ok
+            }
+        }
+
+        struct RecordingFormatter(Rc<RefCell<f64>>);
+        impl graph::ParamFormatter for RecordingFormatter {
+            fn text(&self, _: u32, _: f64) -> Option<String> {
+                None
+            }
+            fn set(&self, _: u32, value: f64) {
+                *self.0.borrow_mut() = value;
+            }
+            fn get(&self, _: u32) -> Option<f64> {
+                Some(*self.0.borrow())
+            }
+            fn parse(&self, _: u32, _: &str) -> Option<f64> {
+                None
+            }
+        }
+
+        let make_loaded =
+            |ok: bool, val: &Rc<RefCell<f64>>, log: &Arc<Mutex<Vec<&'static str>>>| {
+                let (bridge, _rx) = graph::ParamBridge::for_parameters(1);
+                Loaded {
+                    parameters: vec![ParamInfo {
+                        id: 0,
+                        title: "Gain".into(),
+                        units: String::new(),
+                        read_only: false,
+                    }],
+                    values: vec![0.25],
+                    bridge,
+                    formatter: Some(Box::new(RecordingFormatter(Rc::clone(val)))),
+                    editor: None,
+                    notifications: None,
+                    state: Some(Box::new(RecordingState {
+                        log: Arc::clone(log),
+                        ok,
+                        param_value: Rc::clone(val),
+                    })),
+                    processor: Box::new(RecordingProcessor {
+                        log: Arc::clone(log),
+                    }),
+                }
+            };
+
+        let effects = Effects::new();
+        let entry = Entry {
+            format: Format::Vst3,
+            path: PathBuf::from("/nowhere/Test.vst3"),
+            uid: "00".repeat(16),
+            name: "Test".into(),
+            bypassed: false,
+            params: vec![(0, 0.1)],
+            state: "0102".into(),
+        };
+        let mut slot = Slot {
+            id: 1,
+            entry: entry.clone(),
+            plugin: None,
+            error: None,
+        };
+        effects
+            .finish_make(&mut slot, make_loaded(true, &param_value, &log))
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), ["prepare", "restore", "activate"]);
+        assert_eq!(*param_value.borrow(), 0.75);
+        assert_eq!(slot.plugin.as_ref().unwrap().values, [0.75]);
+
+        log.lock().unwrap().clear();
+        *param_value.borrow_mut() = 0.25;
+        let mut fallback_slot = Slot {
+            id: 2,
+            entry,
+            plugin: None,
+            error: None,
+        };
+        effects
+            .finish_make(&mut fallback_slot, make_loaded(false, &param_value, &log))
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), ["prepare", "restore", "activate"]);
+        assert_eq!(*param_value.borrow(), 0.1);
+        assert_eq!(fallback_slot.plugin.as_ref().unwrap().values, [0.1]);
+    }
+
+    #[test]
+    fn poll_auto_resets_and_disables_persistently_non_finite_insert() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let _turn = rack::tests::TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = rack::has_fault();
+        let activations = Arc::new(AtomicUsize::new(0));
+
+        struct FaultingProcessor(Arc<AtomicUsize>);
+        impl graph::AudioProcessor for FaultingProcessor {
+            fn activate(&mut self, _: f64, _: usize, _: usize) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn process(&mut self, buffers: &mut graph::AudioBuffers<'_>) {
+                buffers.channel(0).fill(f32::NAN);
+            }
+        }
+
+        let mut effects = Effects::new();
+        let id = 999_001;
+        effects.slots.push(Slot {
+            id,
+            entry: Entry {
+                format: Format::Vst3,
+                path: PathBuf::from("/nowhere/Fault.vst3"),
+                uid: "00".repeat(16),
+                name: "Fault".into(),
+                bypassed: false,
+                params: Vec::new(),
+                state: String::new(),
+            },
+            plugin: None,
+            error: None,
+        });
+        {
+            let mut rack = rack::lock();
+            rack.prepare(48_000.0);
+            rack.inserts = vec![Insert::new(
+                id,
+                Box::new(FaultingProcessor(Arc::clone(&activations))),
+                false,
+                true,
+            )];
+        }
+        rack::set_enabled(true);
+
+        for attempt in 1..=rack::MAX_AUTO_RESETS {
+            for _ in 0..rack::NON_FINITE_RESET_BLOCKS {
+                let mut samples = vec![0.25; 8];
+                assert!(rack::process(&mut samples, 48_000.0));
+            }
+            effects.poll();
+            assert_eq!(activations.load(Ordering::Relaxed), usize::from(attempt));
+            assert!(rack::lock().inserts[0].active);
+            assert!(effects.slots[0].error.is_none());
+        }
+
+        for _ in 0..rack::NON_FINITE_RESET_BLOCKS {
+            let mut samples = vec![0.25; 8];
+            assert!(rack::process(&mut samples, 48_000.0));
+        }
+        effects.poll();
+        assert!(!rack::lock().inserts[0].active);
+        assert!(
+            effects.slots[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("NaN/Inf"))
+        );
+
+        rack::set_enabled(false);
+        rack::lock().inserts.clear();
+        let _ = rack::has_fault();
     }
 }

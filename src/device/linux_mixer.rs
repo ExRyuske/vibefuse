@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::{ManuallyDrop, size_of};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -33,13 +33,28 @@ const OUT_CHANNELS: usize = 6;
 const INPUT_STREAMS: usize = 5;
 const OUTPUT_BUSES: usize = 3;
 const UNITY: f32 = 16_777_216.0;
-const BUFFER_FRAMES: usize = 256;
+const DEFAULT_BUFFER_FRAMES: usize = 256;
 const DEFAULT_RATE: u32 = 48_000;
 const MAX_RING_FRAMES: usize = 8192;
 const METER_FLOOR_CENTI_DB: i16 = -12_000;
 
-fn backlog_drop_frames(avail_samples: usize, total_frames: usize, channels: usize) -> usize {
-    let max_frames = (total_frames * 3).max(BUFFER_FRAMES * 4);
+static TARGET_BUFFER_FRAMES: AtomicUsize = AtomicUsize::new(DEFAULT_BUFFER_FRAMES);
+
+pub fn set_buffer_frames(frames: usize) {
+    TARGET_BUFFER_FRAMES.store(frames.clamp(32, 1024), Ordering::Relaxed);
+}
+
+fn target_buffer_frames() -> usize {
+    TARGET_BUFFER_FRAMES.load(Ordering::Relaxed)
+}
+
+fn backlog_drop_frames(
+    avail_samples: usize,
+    total_frames: usize,
+    channels: usize,
+    buffer_frames: usize,
+) -> usize {
+    let max_frames = (total_frames * 2).max(buffer_frames * 2);
     let avail_frames = avail_samples / channels;
     if avail_frames > max_frames {
         avail_frames - total_frames
@@ -423,6 +438,7 @@ struct BusOutCtx {
     api: &'static PulseAsyncApi,
     consumer: Consumer<f32>,
     scratch: Vec<f32>,
+    buffer_frames: usize,
 }
 
 struct OutputCtx {
@@ -433,19 +449,23 @@ struct OutputCtx {
     bus_producers: [Producer<f32>; OUTPUT_BUSES],
     scratch_in: [[f32; 2]; INPUT_STREAMS],
     master_buf: Vec<f32>,
+    buffer_frames: usize,
 }
 
 struct NotifyCtx {
     api: &'static PulseAsyncApi,
     mainloop: *mut c_void,
     alive: Arc<AtomicBool>,
+    rt_promoted: AtomicBool,
 }
 
 unsafe extern "C" fn on_context_state(ctx: *mut c_void, userdata: *mut c_void) {
     // SAFETY: `userdata` points to live `NotifyCtx` until mainloop stops.
     let notify = unsafe { &*userdata.cast::<NotifyCtx>() };
     let state = unsafe { (notify.api.ctx_get_state)(ctx) };
-    if matches!(state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
+    if state == PA_CONTEXT_READY && !notify.rt_promoted.swap(true, Ordering::Relaxed) {
+        super::linux_rt::promote_audio_thread();
+    } else if matches!(state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
         notify.alive.store(false, Ordering::Relaxed);
     }
     unsafe { (notify.api.ml_signal)(notify.mainloop, 0) };
@@ -493,14 +513,15 @@ unsafe extern "C" fn on_master_write(stream: *mut c_void, nbytes: usize, userdat
     // Keep queued input latency bounded if a source ran ahead of the clock.
     for (i, consumer) in ctx.consumers.iter_mut().enumerate() {
         let ch = ctx.input_channels[i];
-        let drop_frames = backlog_drop_frames(consumer.slots(), total_frames, ch);
+        let drop_frames =
+            backlog_drop_frames(consumer.slots(), total_frames, ch, ctx.buffer_frames);
         for _ in 0..drop_frames * ch {
             let _ = consumer.pop();
         }
     }
 
     while remaining > 0 {
-        let chunk = remaining.min(BUFFER_FRAMES);
+        let chunk = remaining.min(ctx.buffer_frames);
 
         ctx.master_buf.clear();
 
@@ -567,13 +588,13 @@ unsafe extern "C" fn on_bus_write(stream: *mut c_void, nbytes: usize, userdata: 
     let mut remaining = total_frames;
 
     // Keep queued bus latency bounded if a virtual bus lags behind master.
-    let drop_frames = backlog_drop_frames(ctx.consumer.slots(), total_frames, 2);
+    let drop_frames = backlog_drop_frames(ctx.consumer.slots(), total_frames, 2, ctx.buffer_frames);
     for _ in 0..drop_frames * 2 {
         let _ = ctx.consumer.pop();
     }
 
     while remaining > 0 {
-        let chunk = remaining.min(BUFFER_FRAMES);
+        let chunk = remaining.min(ctx.buffer_frames);
         ctx.scratch.clear();
         for _ in 0..chunk {
             let left = ctx.consumer.pop().unwrap_or(0.0);
@@ -627,6 +648,7 @@ impl PulseEngine {
         hw_source: &str,
         hw_channels: usize,
         rate: u32,
+        buffer_frames: usize,
         matrix: Arc<MixerMatrix>,
     ) -> std::result::Result<Self, String> {
         let api = PulseAsyncApi::get()?;
@@ -641,6 +663,7 @@ impl PulseEngine {
                 api,
                 mainloop,
                 alive: Arc::clone(&alive),
+                rt_promoted: AtomicBool::new(false),
             });
             let notify_ptr = (&raw const *notify).cast_mut().cast::<c_void>();
             let ml_api = (api.ml_get_api)(mainloop);
@@ -714,7 +737,8 @@ impl PulseEngine {
                 buses.push(Box::new(BusOutCtx {
                     api,
                     consumer,
-                    scratch: Vec::with_capacity(BUFFER_FRAMES * 2),
+                    scratch: Vec::with_capacity(buffer_frames * 2),
+                    buffer_frames,
                 }));
             }
             let bus_producers: [Producer<f32>; OUTPUT_BUSES] =
@@ -727,7 +751,8 @@ impl PulseEngine {
                 input_channels,
                 bus_producers,
                 scratch_in: [[0.0; 2]; INPUT_STREAMS],
-                master_buf: Vec::with_capacity(BUFFER_FRAMES * 2),
+                master_buf: Vec::with_capacity(buffer_frames * 2),
+                buffer_frames,
             });
 
             let mut rec_streams = Vec::with_capacity(INPUT_STREAMS);
@@ -757,6 +782,7 @@ impl PulseEngine {
                     bus_name,
                     &format!("VibeFuse Bus {}", bus_idx + 1),
                     rate,
+                    buffer_frames,
                     Some(on_bus_write),
                     bus_ptr,
                 );
@@ -783,6 +809,7 @@ impl PulseEngine {
                     dev,
                     &format!("VibeFuse Input {}", i + 1),
                     rate,
+                    buffer_frames,
                     *ch,
                     input_ptr,
                 ) {
@@ -806,6 +833,7 @@ impl PulseEngine {
                 hw_sink,
                 "VibeFuse Monitor & Phones",
                 rate,
+                buffer_frames,
                 Some(on_master_write),
                 output_ptr,
             ) {
@@ -832,6 +860,7 @@ unsafe fn connect_record(
     device: &str,
     name: &str,
     rate: u32,
+    buffer_frames: usize,
     channels: usize,
     input_ptr: *mut c_void,
 ) -> std::result::Result<*mut c_void, String> {
@@ -840,7 +869,7 @@ unsafe fn connect_record(
         rate,
         channels: channels as u8,
     };
-    let frag = (BUFFER_FRAMES * channels * size_of::<f32>()) as u32;
+    let frag = (buffer_frames * channels * size_of::<f32>()) as u32;
     let attr = PaBufferAttr {
         maxlength: u32::MAX,
         tlength: u32::MAX,
@@ -877,6 +906,7 @@ unsafe fn connect_playback(
     device: &str,
     name: &str,
     rate: u32,
+    buffer_frames: usize,
     write_cb: Option<PaStreamRequestCb>,
     write_ptr: *mut c_void,
 ) -> std::result::Result<*mut c_void, String> {
@@ -885,7 +915,7 @@ unsafe fn connect_playback(
         rate,
         channels: 2,
     };
-    let block = (BUFFER_FRAMES * 2 * size_of::<f32>()) as u32;
+    let block = (buffer_frames * 2 * size_of::<f32>()) as u32;
     let attr = PaBufferAttr {
         maxlength: u32::MAX,
         tlength: block * 2,
@@ -1201,6 +1231,11 @@ pub fn hardware_endpoints_ready(serial: &str) -> bool {
 }
 
 pub struct PipeWireMixer {
+    hw_sink: String,
+    hw_source: String,
+    hw_channels: usize,
+    rate: u32,
+    frames: usize,
     matrix: Arc<MixerMatrix>,
     engine: Option<PulseEngine>,
     modules: Vec<String>,
@@ -1219,10 +1254,23 @@ impl PipeWireMixer {
 
     pub fn start(serial: &str) -> std::result::Result<Self, String> {
         let (hw_sink, hw_source, hw_channels, rate) = find_hardware_endpoints(serial)?;
+        let frames = target_buffer_frames();
         let modules = create_virtual_devices()?;
         let matrix = Arc::new(MixerMatrix::default());
-        match PulseEngine::start(&hw_sink, &hw_source, hw_channels, rate, Arc::clone(&matrix)) {
+        match PulseEngine::start(
+            &hw_sink,
+            &hw_source,
+            hw_channels,
+            rate,
+            frames,
+            Arc::clone(&matrix),
+        ) {
             Ok(engine) => Ok(Self {
+                hw_sink,
+                hw_source,
+                hw_channels,
+                rate,
+                frames,
                 matrix,
                 engine: Some(engine),
                 modules,
@@ -1232,6 +1280,30 @@ impl PipeWireMixer {
                     let _ = run_pactl(&["unload-module", &id]);
                 }
                 Err(err)
+            }
+        }
+    }
+
+    pub fn sync_buffer_frames(&mut self) {
+        let wanted = target_buffer_frames();
+        if wanted == self.frames {
+            return;
+        }
+        self.engine.take();
+        match PulseEngine::start(
+            &self.hw_sink,
+            &self.hw_source,
+            self.hw_channels,
+            self.rate,
+            wanted,
+            Arc::clone(&self.matrix),
+        ) {
+            Ok(engine) => {
+                self.engine = Some(engine);
+                self.frames = wanted;
+            }
+            Err(_) => {
+                self.engine = None;
             }
         }
     }
@@ -1297,7 +1369,9 @@ mod tests {
 
     #[test]
     fn backlog_trim_preserves_full_pipewire_quantum() {
-        assert_eq!(backlog_drop_frames(1024 * 2, 1024, 2), 0);
-        assert_eq!(backlog_drop_frames(4096 * 2, 1024, 2), 3072);
+        assert_eq!(backlog_drop_frames(1024 * 2, 1024, 2, 256), 0);
+        assert_eq!(backlog_drop_frames(4096 * 2, 1024, 2, 256), 3072);
+        assert_eq!(backlog_drop_frames(128 * 2, 64, 2, 64), 0);
+        assert_eq!(backlog_drop_frames(129 * 2, 64, 2, 64), 65);
     }
 }

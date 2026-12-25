@@ -1,6 +1,6 @@
 //! A VST3 plug-in in the chain. The host must keep the order the spec sets:
 //!   createInstance → initialize → setBusArrangements → activateBus →
-//!   setupProcessing → setActive(true) → setProcessing(true) → process… →
+//!   setupProcessing → setState → setActive(true) → setProcessing(true) → process… →
 //!   setProcessing(false) → setActive(false) → terminate
 //! Breaking it is the usual cause of silence and of crashes in plug-ins.
 
@@ -92,6 +92,7 @@ pub struct Vst3Instance {
     output_param_changes_ptr: ComPtr<IParameterChanges>,
     changes: rtrb::Consumer<ParamChange>,
     max_frames: usize,
+    prepared: Option<(f64, usize, usize)>,
     active: bool,
     /// The time plug-ins may ask for: no transport, a running sample count.
     context: ProcessContext,
@@ -255,6 +256,7 @@ pub fn create(module: Arc<Module>, descriptor: &Descriptor) -> Result<Loaded> {
             output_param_changes_ptr,
             changes,
             max_frames: 0,
+            prepared: None,
             active: false,
             // SAFETY: plain numbers, for which zero is valid.
             context: unsafe { std::mem::zeroed() },
@@ -371,7 +373,7 @@ impl Vst3Instance {
 }
 
 impl AudioProcessor for Vst3Instance {
-    fn activate(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<()> {
+    fn prepare(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<()> {
         self.deactivate();
         self.max_frames = max_frames;
         self.configure_buses(channels)?;
@@ -397,7 +399,20 @@ impl AudioProcessor for Vst3Instance {
             if ready != kResultOk {
                 return Err(format!("{}: setupProcessing returned {ready}", self.name));
             }
+        }
+        self.prepared = Some((sample_rate, max_frames, channels));
+        Ok(())
+    }
+
+    fn activate(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<()> {
+        self.deactivate();
+        if self.prepared != Some((sample_rate, max_frames, channels)) {
+            self.prepare(sample_rate, max_frames, channels)?;
+        }
+        // SAFETY: in the order the spec sets.
+        unsafe {
             if self.component.setActive(1) != kResultOk {
+                self.prepared = None;
                 return Err(format!("{}: refused to start", self.name));
             }
             self.processor.setProcessing(1);
@@ -408,6 +423,7 @@ impl AudioProcessor for Vst3Instance {
 
     fn deactivate(&mut self) {
         if std::mem::take(&mut self.active) {
+            self.prepared = None;
             // SAFETY: the reverse of `activate`.
             unsafe {
                 self.processor.setProcessing(0);
@@ -419,14 +435,29 @@ impl AudioProcessor for Vst3Instance {
     fn process(&mut self, buffers: &mut AudioBuffers<'_>) {
         let frames = buffers.frames();
         let channels = buffers.channel_count();
-        if !self.active || frames > self.max_frames || channels == 0 {
+        if !self.active || frames == 0 || frames > self.max_frames || channels == 0 {
             return;
         }
-        if let Some(bus) = self.inputs.first() {
+        if let Some((bus, raw)) = self.inputs.first().zip(self.in_bufs.first_mut()) {
             for (ch, &to) in bus.ptrs.iter().enumerate() {
                 let from = buffers.channel_ref(buffers.source_index(ch));
-                // SAFETY: buffers of `max_frames` made in `activate`.
+                // SAFETY: buffers of `max_frames` made in `prepare`.
                 unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to, frames) };
+            }
+            raw.silenceFlags = 0;
+        }
+        for (bus, raw) in self.inputs.iter().zip(self.in_bufs.iter_mut()).skip(1) {
+            raw.silenceFlags = if bus.channels >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << bus.channels) - 1
+            };
+        }
+        for (bus, raw) in self.outputs.iter().zip(self.out_bufs.iter_mut()) {
+            raw.silenceFlags = 0;
+            for &ptr in &bus.ptrs {
+                // SAFETY: buffers of `max_frames` made in `prepare`.
+                unsafe { std::ptr::write_bytes(ptr, 0, frames) };
             }
         }
         // Changes that do not fit wait for the next block, hence the peek.

@@ -5,11 +5,10 @@
 
 #![allow(non_snake_case)]
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use vst3::Steinberg::Vst::{
     IAttributeList, IAttributeList_iid, IAttributeListTrait, IComponentHandler,
@@ -104,7 +103,7 @@ enum Attribute {
 
 #[derive(Default)]
 pub struct AttributeList {
-    values: RefCell<HashMap<String, Attribute>>,
+    values: Mutex<HashMap<String, Attribute>>,
 }
 
 impl AttributeList {
@@ -115,7 +114,10 @@ impl AttributeList {
     fn set(&self, id: FIDString, value: Attribute) -> tresult {
         match key(id) {
             Some(key) => {
-                self.values.borrow_mut().insert(key, value);
+                self.values
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, value);
                 kResultOk
             }
             None => kInvalidArgument,
@@ -148,7 +150,12 @@ impl IAttributeListTrait for AttributeList {
         let (Some(k), false) = (key(id), value.is_null()) else {
             return kInvalidArgument;
         };
-        match self.values.borrow().get(&k) {
+        match self
+            .values
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&k)
+        {
             // SAFETY: checked above.
             Some(Attribute::Int(v)) => unsafe { *value = *v },
             _ => return kResultFalse,
@@ -164,7 +171,12 @@ impl IAttributeListTrait for AttributeList {
         let (Some(k), false) = (key(id), value.is_null()) else {
             return kInvalidArgument;
         };
-        match self.values.borrow().get(&k) {
+        match self
+            .values
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&k)
+        {
             // SAFETY: checked above.
             Some(Attribute::Float(v)) => unsafe { *value = *v },
             _ => return kResultFalse,
@@ -191,7 +203,7 @@ impl IAttributeListTrait for AttributeList {
         let (Some(k), false) = (key(id), string.is_null()) else {
             return kInvalidArgument;
         };
-        let values = self.values.borrow();
+        let values = self.values.lock().unwrap_or_else(|p| p.into_inner());
         let Some(Attribute::Text(text)) = values.get(&k) else {
             return kResultFalse;
         };
@@ -223,7 +235,7 @@ impl IAttributeListTrait for AttributeList {
         let (Some(k), false, false) = (key(id), data.is_null(), sizeInBytes.is_null()) else {
             return kInvalidArgument;
         };
-        let values = self.values.borrow();
+        let values = self.values.lock().unwrap_or_else(|p| p.into_inner());
         let Some(Attribute::Binary(bytes)) = values.get(&k) else {
             return kResultFalse;
         };
@@ -239,7 +251,7 @@ impl IAttributeListTrait for AttributeList {
 
 /// A message between a component and its controller.
 pub struct Message {
-    id: RefCell<CString>,
+    id: Mutex<CString>,
     /// `getAttributes` lends the list without a reference.
     attributes: Option<ComPtr<IAttributeList>>,
 }
@@ -247,7 +259,7 @@ pub struct Message {
 impl Message {
     pub fn new() -> ComWrapper<Self> {
         ComWrapper::new(Self {
-            id: RefCell::new(CString::default()),
+            id: Mutex::new(CString::default()),
             attributes: AttributeList::new().to_com_ptr::<IAttributeList>(),
         })
     }
@@ -259,13 +271,14 @@ impl Class for Message {
 
 impl IMessageTrait for Message {
     unsafe fn getMessageID(&self) -> *const c_char {
-        self.id.borrow().as_ptr()
+        self.id.lock().unwrap_or_else(|p| p.into_inner()).as_ptr()
     }
 
     unsafe fn setMessageID(&self, id: *const c_char) {
         if !id.is_null() {
             // SAFETY: a NUL-terminated string from the plug-in.
-            *self.id.borrow_mut() = unsafe { CStr::from_ptr(id) }.to_owned();
+            *self.id.lock().unwrap_or_else(|p| p.into_inner()) =
+                unsafe { CStr::from_ptr(id) }.to_owned();
         }
     }
 
@@ -278,29 +291,32 @@ impl IMessageTrait for Message {
 
 /// A stream in memory, for states.
 pub struct MemoryStream {
-    data: RefCell<Vec<u8>>,
-    position: RefCell<i64>,
+    data: Mutex<Vec<u8>>,
+    position: Mutex<i64>,
 }
 
 impl MemoryStream {
     pub fn new(data: Vec<u8>) -> ComWrapper<Self> {
         ComWrapper::new(Self {
-            data: RefCell::new(data),
-            position: RefCell::new(0),
+            data: Mutex::new(data),
+            position: Mutex::new(0),
         })
     }
 
     pub fn bytes(&self) -> Vec<u8> {
-        self.data.borrow().clone()
+        self.data.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Between writing and reading.
     pub fn rewind(&self) {
-        *self.position.borrow_mut() = 0;
+        *self.position.lock().unwrap_or_else(|p| p.into_inner()) = 0;
     }
 
     pub fn is_empty(&self) -> bool {
-        self.data.borrow().is_empty()
+        self.data
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 }
 
@@ -313,8 +329,8 @@ impl IBStreamTrait for MemoryStream {
         if buffer.is_null() || numBytes < 0 {
             return kInvalidArgument;
         }
-        let data = self.data.borrow();
-        let mut position = self.position.borrow_mut();
+        let data = self.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut position = self.position.lock().unwrap_or_else(|p| p.into_inner());
         let start = (*position).clamp(0, data.len() as i64) as usize;
         let count = (numBytes as usize).min(data.len() - start);
         // SAFETY: the plug-in's buffer holds `numBytes`; `count` is no more.
@@ -337,8 +353,8 @@ impl IBStreamTrait for MemoryStream {
         if buffer.is_null() || numBytes < 0 {
             return kInvalidArgument;
         }
-        let mut data = self.data.borrow_mut();
-        let mut position = self.position.borrow_mut();
+        let mut data = self.data.lock().unwrap_or_else(|p| p.into_inner());
+        let mut position = self.position.lock().unwrap_or_else(|p| p.into_inner());
         let start = (*position).max(0) as usize;
         let count = numBytes as usize;
         if data.len() < start + count {
@@ -356,8 +372,8 @@ impl IBStreamTrait for MemoryStream {
     }
 
     unsafe fn seek(&self, pos: i64, mode: i32, result: *mut i64) -> tresult {
-        let length = self.data.borrow().len() as i64;
-        let mut position = self.position.borrow_mut();
+        let length = self.data.lock().unwrap_or_else(|p| p.into_inner()).len() as i64;
+        let mut position = self.position.lock().unwrap_or_else(|p| p.into_inner());
         // From the start, from here, from the end.
         let target = match mode {
             0 => pos,
@@ -378,7 +394,7 @@ impl IBStreamTrait for MemoryStream {
             return kInvalidArgument;
         }
         // SAFETY: checked above.
-        unsafe { *pos = *self.position.borrow() };
+        unsafe { *pos = *self.position.lock().unwrap_or_else(|p| p.into_inner()) };
         kResultOk
     }
 }

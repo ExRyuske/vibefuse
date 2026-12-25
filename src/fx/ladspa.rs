@@ -373,6 +373,12 @@ impl AudioProcessor for LadspaInstance {
         }
         self.inputs = vec![vec![0.0; max_frames]; self.audio_in.len()];
         self.outputs = vec![vec![0.0; max_frames]; self.audio_out.len()];
+        while let Ok(change) = self.changes.pop() {
+            if let Some(slot) = self.control_in.iter().position(|&p| p as u32 == change.id) {
+                self.control_values[slot] =
+                    self.ports[self.control_in[slot]].denormalize(change.value);
+            }
+        }
         // SAFETY: the buffers stay put until the next `activate` or
         // `deactivate`, as LADSPA requires.
         unsafe {
@@ -414,7 +420,7 @@ impl AudioProcessor for LadspaInstance {
     fn process(&mut self, buffers: &mut AudioBuffers<'_>) {
         let Some(handle) = self.handle else { return };
         let frames = buffers.frames();
-        if frames > self.max_frames || buffers.channel_count() == 0 {
+        if frames == 0 || frames > self.max_frames || buffers.channel_count() == 0 {
             return;
         }
         while let Ok(change) = self.changes.pop() {

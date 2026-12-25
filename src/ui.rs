@@ -129,6 +129,13 @@ pub fn run(start: Start) -> Result<(), slint::PlatformError> {
     } else {
         Pace::Visible
     };
+    #[cfg(target_os = "linux")]
+    if demo.is_none() {
+        let initial = Settings::load();
+        crate::device::linux_mixer::set_buffer_frames(fx::output::buffer_frames(
+            initial.effects.buffer_frames,
+        ));
+    }
     let (commands, worker_handle) = worker::spawn_joinable(bus, restore, pace, move |event| {
         slint::invoke_from_event_loop(move || {
             with(|c| c.on_event(event));
@@ -1917,10 +1924,13 @@ impl Controller {
         let running = self.effects.active() && self.status == STATUS_CONNECTED && !self.demo;
         let output = self.settings.effects.output.as_deref().filter(|_| running);
         #[cfg(target_os = "linux")]
-        fx::output::set(
-            output,
-            fx::output::buffer_frames(self.settings.effects.buffer_frames),
-        );
+        {
+            let frames = fx::output::buffer_frames(self.settings.effects.buffer_frames);
+            if !self.demo {
+                crate::device::linux_mixer::set_buffer_frames(frames);
+            }
+            fx::output::set(output, frames);
+        }
         #[cfg(windows)]
         fx::output::set(output);
         if !self.demo {

@@ -220,7 +220,8 @@ impl Device for KernelUsbDevice {
     }
 
     fn needs_reconnect(&mut self) -> bool {
-        if let Some(mixer) = &self.mixer {
+        if let Some(mixer) = &mut self.mixer {
+            mixer.sync_buffer_frames();
             return !mixer.is_healthy();
         }
         if self.last_mixer_probe.elapsed() >= Duration::from_secs(2) {
@@ -459,7 +460,8 @@ impl Device for LibusbDevice {
     }
 
     fn needs_reconnect(&mut self) -> bool {
-        if let Some(mixer) = &self.mixer {
+        if let Some(mixer) = &mut self.mixer {
+            mixer.sync_buffer_frames();
             return !mixer.is_healthy();
         }
         if self.last_mixer_probe.elapsed() >= Duration::from_secs(2) {

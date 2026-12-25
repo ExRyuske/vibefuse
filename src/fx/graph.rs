@@ -153,6 +153,12 @@ impl ParamInbox {
 /// What runs in the chain. `process` is called on the audio thread: no
 /// allocation, no locks, no I/O, no panics there.
 pub trait AudioProcessor: Send {
+    /// Prepares buses, sample rate and block size while the plug-in is still
+    /// inactive, before restoring its saved state and calling [`Self::activate`].
+    fn prepare(&mut self, _sample_rate: f64, _max_frames: usize, _channels: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Prepares for `process`, off the audio thread. `max_frames` bounds the
     /// blocks to come, `channels` is the chain's channel count.
     fn activate(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<()>;

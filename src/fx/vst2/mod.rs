@@ -113,6 +113,12 @@ struct Vst2Instance {
 unsafe impl Send for Vst2Instance {}
 
 impl AudioProcessor for Vst2Instance {
+    fn prepare(&mut self, sample_rate: f64, max_frames: usize, _channels: usize) -> Result<()> {
+        self.plugin.set_sample_rate(sample_rate as f32);
+        self.plugin.set_block_size(max_frames);
+        Ok(())
+    }
+
     fn activate(&mut self, sample_rate: f64, max_frames: usize, _channels: usize) -> Result<()> {
         self.deactivate();
         let inputs = self.plugin.num_inputs().max(0) as usize;
@@ -140,7 +146,7 @@ impl AudioProcessor for Vst2Instance {
 
     fn process(&mut self, buffers: &mut AudioBuffers<'_>) {
         let frames = buffers.frames();
-        if !self.active || frames > self.max_frames || buffers.channel_count() == 0 {
+        if !self.active || frames == 0 || frames > self.max_frames || buffers.channel_count() == 0 {
             return;
         }
         while let Ok(change) = self.changes.pop() {

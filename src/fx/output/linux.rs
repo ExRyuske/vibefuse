@@ -55,9 +55,12 @@ const PA_STREAM_FAILED: c_int = 3;
 const PA_STREAM_TERMINATED: c_int = 4;
 const PA_STREAM_INTERPOLATE_TIMING: c_int = 0x0002;
 const PA_STREAM_AUTO_TIMING_UPDATE: c_int = 0x0008;
+const PA_STREAM_DONT_MOVE: c_int = 0x0200;
 const PA_STREAM_ADJUST_LATENCY: c_int = 0x2000;
-const STREAM_FLAGS: c_int =
-    PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_ADJUST_LATENCY;
+const STREAM_FLAGS: c_int = PA_STREAM_INTERPOLATE_TIMING
+    | PA_STREAM_AUTO_TIMING_UPDATE
+    | PA_STREAM_DONT_MOVE
+    | PA_STREAM_ADJUST_LATENCY;
 const PA_SEEK_RELATIVE: c_int = 0;
 
 #[cfg(target_endian = "big")]
@@ -136,6 +139,7 @@ type StreamWriteFn = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 type StreamGetLatencyFn = unsafe extern "C" fn(*mut c_void, *mut u64, *mut c_int) -> c_int;
+type StreamGetDeviceNameFn = unsafe extern "C" fn(*const c_void) -> *const c_char;
 type PaStrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
 
 struct PulseApi {
@@ -167,6 +171,7 @@ struct PulseApi {
     stream_writable_size: StreamWritableSizeFn,
     stream_write: StreamWriteFn,
     stream_get_latency: StreamGetLatencyFn,
+    stream_get_device_name: StreamGetDeviceNameFn,
     strerror: PaStrerrorFn,
 }
 
@@ -229,6 +234,7 @@ impl PulseApi {
                 stream_writable_size: sym!(b"pa_stream_writable_size\0", StreamWritableSizeFn),
                 stream_write: sym!(b"pa_stream_write\0", StreamWriteFn),
                 stream_get_latency: sym!(b"pa_stream_get_latency\0", StreamGetLatencyFn),
+                stream_get_device_name: sym!(b"pa_stream_get_device_name\0", StreamGetDeviceNameFn),
                 strerror: sym!(b"pa_strerror\0", PaStrerrorFn),
                 _lib: ManuallyDrop::new(lib),
             })
@@ -257,6 +263,34 @@ struct PulseSession {
     context: *mut c_void,
     record: *mut c_void,
     playback: *mut c_void,
+    record_device: Option<String>,
+    playback_device: Option<String>,
+}
+
+fn latency_too_high(latency: u64, negative: c_int) -> bool {
+    negative == 0 && latency > OUTPUT_LATENCY_LIMIT
+}
+
+fn record_buffer_attr(frames: usize, in_channels: usize) -> PaBufferAttr {
+    let in_frag = (frames * in_channels * size_of::<f32>()) as u32;
+    PaBufferAttr {
+        maxlength: u32::MAX,
+        tlength: u32::MAX,
+        prebuf: u32::MAX,
+        minreq: u32::MAX,
+        fragsize: in_frag,
+    }
+}
+
+fn playback_buffer_attr(frames: usize) -> PaBufferAttr {
+    let out_block = (frames * 2 * size_of::<f32>()) as u32;
+    PaBufferAttr {
+        maxlength: u32::MAX,
+        tlength: out_block * 2,
+        prebuf: 0,
+        minreq: out_block,
+        fragsize: u32::MAX,
+    }
 }
 
 impl PulseSession {
@@ -281,22 +315,8 @@ impl PulseSession {
             rate,
             channels: 2,
         };
-        let in_frag = (frames * in_channels * size_of::<f32>()) as u32;
-        let in_attr = PaBufferAttr {
-            maxlength: in_frag * 4,
-            tlength: u32::MAX,
-            prebuf: u32::MAX,
-            minreq: u32::MAX,
-            fragsize: in_frag,
-        };
-        let out_block = (frames * 2 * size_of::<f32>()) as u32;
-        let out_attr = PaBufferAttr {
-            maxlength: out_block * 8,
-            tlength: out_block * 4,
-            prebuf: 0,
-            minreq: out_block,
-            fragsize: u32::MAX,
-        };
+        let in_attr = record_buffer_attr(frames, in_channels);
+        let out_attr = playback_buffer_attr(frames);
         // SAFETY: all handles are owned by this session and freed in `Drop`.
         unsafe {
             let mainloop = (api.ml_new)();
@@ -309,6 +329,8 @@ impl PulseSession {
                 context: std::ptr::null_mut(),
                 record: std::ptr::null_mut(),
                 playback: std::ptr::null_mut(),
+                record_device: None,
+                playback_device: None,
             };
             let loop_api = (api.ml_get_api)(mainloop);
             if loop_api.is_null() {
@@ -372,8 +394,27 @@ impl PulseSession {
                 return Err(session.error_text());
             }
             session.wait_stream(playback, stop, Instant::now() + CONNECT_TIMEOUT)?;
+            session.record_device = session.stream_device_name(record);
+            session.playback_device = session.stream_device_name(playback);
             Ok(session)
         }
+    }
+
+    fn stream_device_name(&self, stream: *const c_void) -> Option<String> {
+        if stream.is_null() {
+            return None;
+        }
+        // SAFETY: `pa_stream_get_device_name` returns a borrowed NUL-terminated string or null.
+        let ptr = unsafe { (self.api.stream_get_device_name)(stream) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null string valid while the stream stays connected on this thread.
+        Some(
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 
     fn error_text(&self) -> String {
@@ -484,7 +525,7 @@ impl PulseSession {
             self.pump(PUMP_TIMEOUT)?;
             self.check_ready()?;
 
-            let mut read_bytes = 0usize;
+            let mut real_read_bytes = 0usize;
             loop {
                 let mut data: *const c_void = std::ptr::null();
                 let mut len = 0usize;
@@ -503,14 +544,14 @@ impl PulseSession {
                     // SAFETY: `peek` promises `len` readable bytes.
                     let samples = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), count) };
                     in_data.extend_from_slice(samples);
+                    real_read_bytes = real_read_bytes.saturating_add(len);
                 }
                 // SAFETY: pairs with the successful `peek`.
                 if unsafe { (self.api.stream_drop)(self.record) } < 0 {
                     return Err(self.error_text());
                 }
-                read_bytes = read_bytes.saturating_add(len);
             }
-            if read_bytes > 0 {
+            if real_read_bytes > 0 {
                 progress.touch_input();
             }
             if (in_data.len().saturating_sub(in_pos)) / in_channels > max_backlog_frames {
@@ -585,8 +626,27 @@ impl PulseSession {
                 let rc = unsafe {
                     (self.api.stream_get_latency)(self.playback, &mut latency, &mut negative)
                 };
-                if rc >= 0 && (negative != 0 || latency > OUTPUT_LATENCY_LIMIT) {
-                    return Err("effects playback latency is too high".to_owned());
+                if rc >= 0 && latency_too_high(latency, negative) {
+                    return Err(format!(
+                        "effects playback latency is too high ({latency} us)"
+                    ));
+                }
+                if let (Some(expected), Some(actual)) =
+                    (&self.record_device, self.stream_device_name(self.record))
+                    && &actual != expected
+                {
+                    return Err(format!(
+                        "effects input stream moved from '{expected}' to '{actual}'"
+                    ));
+                }
+                if let (Some(expected), Some(actual)) = (
+                    &self.playback_device,
+                    self.stream_device_name(self.playback),
+                ) && &actual != expected
+                {
+                    return Err(format!(
+                        "effects output stream moved from '{expected}' to '{actual}'"
+                    ));
                 }
                 next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
             }
@@ -1131,21 +1191,25 @@ impl Running {
                     Ok(Err(error)) => {
                         let _ = ready_tx.send(Err(error));
                         alive_flag.store(false, Ordering::Release);
+                        WAKE.notify_all();
                         return;
                     }
                     Err(_) => {
                         let _ = ready_tx.send(Err(tr!("PulseAudio stream failed")));
                         alive_flag.store(false, Ordering::Release);
+                        WAKE.notify_all();
                         return;
                     }
                 };
                 progress_flag.mark_ready();
                 if ready_tx.send(Ok(())).is_ok() {
+                    crate::device::linux_rt::promote_audio_thread();
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _ = session.run(rate, in_channels, frames, &stop_flag, &progress_flag);
                     }));
                 }
                 alive_flag.store(false, Ordering::Release);
+                WAKE.notify_all();
             })
             .map_err(|e| format!("effects audio thread: {e}"))?;
 
@@ -1369,5 +1433,30 @@ Source #11
                 channels: 2,
             })
         );
+    }
+
+    #[test]
+    fn negative_latency_is_not_treated_as_overflow() {
+        assert!(!latency_too_high(OUTPUT_LATENCY_LIMIT + 1, 1));
+        assert!(!latency_too_high(OUTPUT_LATENCY_LIMIT, 0));
+        assert!(latency_too_high(OUTPUT_LATENCY_LIMIT + 1, 0));
+    }
+
+    #[test]
+    fn stream_flags_prevent_silent_rerouting() {
+        assert_ne!(STREAM_FLAGS & PA_STREAM_DONT_MOVE, 0);
+    }
+
+    #[test]
+    fn playback_buffer_uses_two_blocks() {
+        let playback = playback_buffer_attr(64);
+        assert_eq!(playback.maxlength, u32::MAX);
+        assert_eq!(playback.prebuf, 0);
+        assert_eq!(playback.tlength, playback.minreq * 2);
+        assert_eq!(playback.minreq, (64 * 2 * size_of::<f32>()) as u32);
+
+        let record = record_buffer_attr(64, 1);
+        assert_eq!(record.maxlength, u32::MAX);
+        assert_eq!(record.fragsize, (64 * size_of::<f32>()) as u32);
     }
 }

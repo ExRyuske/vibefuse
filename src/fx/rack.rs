@@ -17,6 +17,12 @@ pub const MAX_BLOCK: usize = 1024;
 /// The microphone is mono, and so is the chain: plug-ins that want stereo
 /// get it doubled and give back their left channel.
 pub const CHANNELS: usize = 1;
+/// Consecutive blocks containing NaN/Inf before an insert is reset.
+pub const NON_FINITE_RESET_BLOCKS: u32 = 4;
+/// Maximum automatic resets before a persistently faulting insert is disabled.
+pub const MAX_AUTO_RESETS: u8 = 3;
+/// Clean blocks needed after an auto-reset to clear the reset counter.
+const CLEAN_BLOCKS_TO_RECOVER: u32 = 50;
 
 /// A plug-in in the chain.
 pub struct Insert {
@@ -26,6 +32,43 @@ pub struct Insert {
     pub bypassed: bool,
     /// Activated for the rack's rate; one that refused is skipped.
     pub active: bool,
+    consecutive_non_finite: u32,
+    clean_blocks: u32,
+    auto_resets: u8,
+}
+
+impl Insert {
+    pub fn new(id: u64, processor: Box<dyn AudioProcessor>, bypassed: bool, active: bool) -> Self {
+        Self {
+            id,
+            processor,
+            bypassed,
+            active,
+            consecutive_non_finite: 0,
+            clean_blocks: 0,
+            auto_resets: 0,
+        }
+    }
+
+    pub fn reset_fault_state(&mut self) {
+        self.consecutive_non_finite = 0;
+        self.clean_blocks = 0;
+        self.auto_resets = 0;
+    }
+
+    pub fn needs_reset(&self) -> bool {
+        self.consecutive_non_finite >= NON_FINITE_RESET_BLOCKS
+    }
+
+    pub fn can_auto_reset(&self) -> bool {
+        self.auto_resets < MAX_AUTO_RESETS
+    }
+
+    pub fn mark_auto_reset(&mut self) {
+        self.auto_resets = self.auto_resets.saturating_add(1);
+        self.consecutive_non_finite = 0;
+        self.clean_blocks = 0;
+    }
 }
 
 pub struct Rack {
@@ -42,6 +85,8 @@ static RACK: Mutex<Rack> = Mutex::new(Rack {
 });
 /// The master switch, read before anything else on each block.
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Set on the audio thread when any insert produced non-finite samples.
+static HAS_FAULT: AtomicBool = AtomicBool::new(false);
 
 /// The rack for the window. Waits at most one block of the audio thread.
 pub fn lock() -> MutexGuard<'static, Rack> {
@@ -50,6 +95,11 @@ pub fn lock() -> MutexGuard<'static, Rack> {
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Returns true once after any insert produced NaN/Inf on the audio thread.
+pub fn has_fault() -> bool {
+    HAS_FAULT.swap(false, Ordering::AcqRel)
 }
 
 impl Rack {
@@ -62,6 +112,7 @@ impl Rack {
         self.rate = rate;
         let mut failed = Vec::new();
         for insert in &mut self.inserts {
+            insert.reset_fault_state();
             insert.processor.deactivate();
             match insert.processor.activate(rate, MAX_BLOCK, CHANNELS) {
                 Ok(()) => insert.active = true,
@@ -92,15 +143,36 @@ impl Rack {
         let Rack {
             inserts, buffers, ..
         } = self;
-        let mut audio = AudioBuffers::new(buffers, frames);
-        for insert in inserts.iter_mut().filter(|i| i.active && !i.bypassed) {
-            insert.processor.process(&mut audio);
-        }
-        // A filter gone wild gives NaN or infinity from then on: silence is
-        // better than that on the card and in every mix.
         for sample in &mut buffers[0][..frames] {
             if !sample.is_finite() {
                 *sample = 0.0;
+            }
+        }
+        let mut audio = AudioBuffers::new(buffers, frames);
+        for insert in inserts.iter_mut().filter(|i| i.active && !i.bypassed) {
+            insert.processor.process(&mut audio);
+            // A filter gone wild gives NaN or infinity from then on: isolate
+            // it immediately so downstream plug-ins do not latch onto NaN.
+            let mut bad = false;
+            for sample in audio.channel(0) {
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                    bad = true;
+                }
+            }
+            if bad {
+                insert.consecutive_non_finite = insert.consecutive_non_finite.saturating_add(1);
+                insert.clean_blocks = 0;
+                HAS_FAULT.store(true, Ordering::Release);
+            } else {
+                insert.consecutive_non_finite = 0;
+                if insert.auto_resets > 0 {
+                    insert.clean_blocks = insert.clean_blocks.saturating_add(1);
+                    if insert.clean_blocks >= CLEAN_BLOCKS_TO_RECOVER {
+                        insert.auto_resets = 0;
+                        insert.clean_blocks = 0;
+                    }
+                }
             }
         }
     }
@@ -196,18 +268,8 @@ pub(crate) mod tests {
         {
             let mut rack = lock();
             rack.inserts = vec![
-                Insert {
-                    id: 1,
-                    processor: Box::new(Gain(2.0)),
-                    bypassed: false,
-                    active: false,
-                },
-                Insert {
-                    id: 2,
-                    processor: Box::new(Gain(10.0)),
-                    bypassed: true,
-                    active: false,
-                },
+                Insert::new(1, Box::new(Gain(2.0)), false, false),
+                Insert::new(2, Box::new(Gain(10.0)), true, false),
             ];
             assert!(rack.activate(48_000.0).is_empty());
         }
@@ -237,14 +299,10 @@ pub(crate) mod tests {
         let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
         {
             let mut rack = lock();
-            rack.inserts = vec![Insert {
-                id: 1,
-                processor: Box::new(Gain(f32::NAN)),
-                bypassed: false,
-                active: false,
-            }];
+            rack.inserts = vec![Insert::new(1, Box::new(Gain(f32::NAN)), false, false)];
             rack.activate(48_000.0);
         }
+        let _ = has_fault();
         set_enabled(true);
         let held = lock();
         let mut samples = vec![0.25; 8];
@@ -253,6 +311,116 @@ pub(crate) mod tests {
         // NaN from a plug-in reaches nobody.
         assert!(process(&mut samples, 48_000.0));
         assert_eq!(samples, vec![0.0; 8]);
+        assert!(has_fault());
+        set_enabled(false);
+        lock().inserts.clear();
+    }
+
+    struct LatchNaN(bool);
+
+    impl AudioProcessor for LatchNaN {
+        fn activate(&mut self, _: f64, _: usize, _: usize) -> Result<()> {
+            self.0 = false;
+            Ok(())
+        }
+
+        fn process(&mut self, buffers: &mut AudioBuffers<'_>) {
+            for sample in buffers.channel(0) {
+                if !sample.is_finite() {
+                    self.0 = true;
+                }
+                if self.0 {
+                    *sample = f32::NAN;
+                } else {
+                    *sample *= 2.0;
+                }
+            }
+        }
+    }
+
+    struct EmitNaNOnce(bool);
+
+    impl AudioProcessor for EmitNaNOnce {
+        fn activate(&mut self, _: f64, _: usize, _: usize) -> Result<()> {
+            self.0 = true;
+            Ok(())
+        }
+
+        fn process(&mut self, buffers: &mut AudioBuffers<'_>) {
+            if self.0 {
+                self.0 = false;
+                buffers.channel(0)[0] = f32::NAN;
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_output_is_isolated_before_downstream_inserts() {
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = has_fault();
+        {
+            let mut rack = lock();
+            rack.inserts = vec![
+                Insert::new(1, Box::new(EmitNaNOnce(true)), false, false),
+                Insert::new(2, Box::new(LatchNaN(false)), false, false),
+            ];
+            assert!(rack.activate(48_000.0).is_empty());
+        }
+        set_enabled(true);
+
+        let mut first = vec![0.25; 8];
+        assert!(process(&mut first, 48_000.0));
+        assert!(has_fault());
+        assert_eq!(first[0], 0.0);
+        assert_eq!(&first[1..], &[0.5; 7]);
+
+        let mut second = vec![0.25; 8];
+        assert!(process(&mut second, 48_000.0));
+        assert!(!has_fault());
+        assert_eq!(second, vec![0.5; 8]);
+
+        set_enabled(false);
+        lock().inserts.clear();
+    }
+
+    #[test]
+    fn repeated_non_finite_output_flags_insert_for_reset() {
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = has_fault();
+        {
+            let mut rack = lock();
+            rack.inserts = vec![Insert::new(1, Box::new(Gain(f32::INFINITY)), false, false)];
+            assert!(rack.activate(48_000.0).is_empty());
+        }
+        set_enabled(true);
+
+        for _ in 0..NON_FINITE_RESET_BLOCKS {
+            let mut samples = vec![0.25; 8];
+            assert!(process(&mut samples, 48_000.0));
+            assert_eq!(samples, vec![0.0; 8]);
+        }
+        assert!(has_fault());
+        {
+            let mut rack = lock();
+            let insert = &mut rack.inserts[0];
+            assert!(insert.needs_reset());
+            assert!(insert.can_auto_reset());
+            insert.mark_auto_reset();
+            assert!(!insert.needs_reset());
+            insert.processor = Box::new(Gain(1.0));
+        }
+
+        for _ in 0..CLEAN_BLOCKS_TO_RECOVER {
+            let mut samples = vec![0.25; 8];
+            assert!(process(&mut samples, 48_000.0));
+            assert_eq!(samples, vec![0.25; 8]);
+        }
+        assert!(!has_fault());
+        {
+            let rack = lock();
+            assert_eq!(rack.inserts[0].auto_resets, 0);
+        }
+
         set_enabled(false);
         lock().inserts.clear();
     }
