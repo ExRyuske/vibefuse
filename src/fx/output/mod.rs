@@ -1,5 +1,5 @@
 //! Where the effects play. The chain always takes Input 1 of the MiniFuse;
-//! the user picks the output: on Linux any PipeWire / PulseAudio sink, on
+//! the user picks the output: on Linux any PipeWire sink, on
 //! Windows a pair of outputs of Arturia's ASIO driver. The stream runs only
 //! while the effects are on.
 //!

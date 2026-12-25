@@ -231,8 +231,8 @@ msgstr "По умолчанию ({})"
 msgid "Effects buffer size"
 msgstr "Размер буфера эффектов"
 
-msgid "In samples. Applies only to VibeFuse effects, not to the system audio buffer."
-msgstr "В сэмплах. Меняет буфер эффектов VibeFuse, но не системный аудиобуфер."
+msgid "In samples. Applies to VibeFuse effects and its virtual mixer, not to the system audio buffer."
+msgstr "В сэмплах. Меняет буфер эффектов и виртуального микшера VibeFuse, но не системный аудиобуфер."
 
 msgid "ASIO buffer size"
 msgstr "Буфер ASIO"
@@ -477,17 +477,14 @@ msgstr "Выберите, куда выводить эффекты: MiniFuse, ч
 msgid "Input 1 plays on the chosen output with these effects. A VibeFuse output brings it into the mixer as a strip of its own."
 msgstr "Вход 1 с этими эффектами звучит на выбранном выходе. Выход VibeFuse приводит его в микшер отдельной полосой."
 
-msgid "PipeWire / PulseAudio is not available"
-msgstr "PipeWire / PulseAudio недоступен"
+msgid "PipeWire is not available"
+msgstr "PipeWire недоступен"
 
-msgid "Could not load libpulse.so.0"
-msgstr "Не удалось загрузить libpulse.so.0"
+msgid "Could not load libpipewire-0.3.so.0"
+msgstr "Не удалось загрузить libpipewire-0.3.so.0"
 
-msgid "PulseAudio main loop failed"
-msgstr "Не удалось запустить цикл PulseAudio"
+msgid "PipeWire stream failed"
+msgstr "Ошибка аудиопотока PipeWire"
 
-msgid "PulseAudio stream failed"
-msgstr "Ошибка аудиопотока PulseAudio"
-
-msgid "PulseAudio did not respond"
-msgstr "PulseAudio не отвечает"
+msgid "PipeWire did not respond"
+msgstr "PipeWire не отвечает"

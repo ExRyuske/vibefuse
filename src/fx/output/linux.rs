@@ -1,23 +1,22 @@
-//! The effects' stream on Linux via PipeWire / PulseAudio (`pipewire-pulse`
-//! or PulseAudio). Devices are discovered through `pactl` (JSON with plain-text
-//! fallback for older versions) and audio runs through dynamically loaded
-//! `libpulse.so.0` on a dedicated thread so building needs no audio
-//! development headers. The stream is driven by a bounded event loop, so a
-//! stalled server or microphone is noticed and reopened without hanging.
+//! The effects' stream on Linux via native PipeWire (`libpipewire-0.3.so.0`).
+//!
+//! Devices are discovered through `pw-dump` and audio runs directly inside
+//! PipeWire's real-time graph (`pw_filter` with `PW_FILTER_FLAG_RT_PROCESS`),
+//! with no PulseAudio layer or extra intermediate buffers.
 
-use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::mem::ManuallyDrop;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-
 use super::{Output, Status};
+use crate::device::pipewire::{
+    self, PW_FILTER_FLAG_RT_PROCESS, PW_FILTER_PORT_FLAG_MAP_BUFFERS, PW_FILTER_STATE_ERROR,
+    PW_FILTER_STATE_PAUSED, PW_FILTER_STATE_STREAMING, PW_ID_ANY, PipeWireApi, PortKind,
+    PwFilterEvents, PwLink, SPA_DIRECTION_INPUT, SPA_DIRECTION_OUTPUT, SpaIoPosition,
+};
 use crate::fx::rack;
 use crate::tr;
 
@@ -33,11 +32,8 @@ pub fn buffer_frames(saved: Option<usize>) -> usize {
         .unwrap_or(DEFAULT_BUFFER_FRAMES)
 }
 
-const OUTPUT_LATENCY_LIMIT: u64 = 250_000;
-const LATENCY_CHECK_PERIOD: Duration = Duration::from_secs(2);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const PUMP_TIMEOUT: Duration = Duration::from_millis(20);
 const DEFAULT_RATE: u32 = 48_000;
 const LOOK: Duration = Duration::from_secs(1);
 const RETRIES: [Duration; 3] = [
@@ -46,648 +42,425 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(5),
 ];
 
-const PA_CONTEXT_NOFLAGS: c_int = 0;
-const PA_CONTEXT_READY: c_int = 4;
-const PA_CONTEXT_FAILED: c_int = 5;
-const PA_CONTEXT_TERMINATED: c_int = 6;
-const PA_STREAM_READY: c_int = 2;
-const PA_STREAM_FAILED: c_int = 3;
-const PA_STREAM_TERMINATED: c_int = 4;
-const PA_STREAM_INTERPOLATE_TIMING: c_int = 0x0002;
-const PA_STREAM_AUTO_TIMING_UPDATE: c_int = 0x0008;
-const PA_STREAM_DONT_MOVE: c_int = 0x0200;
-const PA_STREAM_ADJUST_LATENCY: c_int = 0x2000;
-const STREAM_FLAGS: c_int = PA_STREAM_INTERPOLATE_TIMING
-    | PA_STREAM_AUTO_TIMING_UPDATE
-    | PA_STREAM_DONT_MOVE
-    | PA_STREAM_ADJUST_LATENCY;
-const PA_SEEK_RELATIVE: c_int = 0;
-
-#[cfg(target_endian = "big")]
-const PA_SAMPLE_FLOAT32NE: c_int = 6;
-#[cfg(not(target_endian = "big"))]
-const PA_SAMPLE_FLOAT32NE: c_int = 5;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaSampleSpec {
-    format: c_int,
-    rate: u32,
-    channels: u8,
+struct PipeWireFxState {
+    api: &'static PipeWireApi,
+    thread_loop: *mut c_void,
+    in_port: *mut c_void,
+    out_l: *mut c_void,
+    out_r: *mut c_void,
+    default_rate: u32,
+    actual_rate: Arc<AtomicU32>,
+    filter_state: AtomicI32,
+    alive: Arc<AtomicBool>,
+    progress: Arc<Progress>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaBufferAttr {
-    maxlength: u32,
-    tlength: u32,
-    prebuf: u32,
-    minreq: u32,
-    fragsize: u32,
+fn wake_supervisor() {
+    WAKE.notify_all();
 }
 
-type PaNotifyCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
-type PaIoNotifyCb = unsafe extern "C" fn(*mut c_void, usize, *mut c_void);
-
-type MainloopNewFn = unsafe extern "C" fn() -> *mut c_void;
-type MainloopFreeFn = unsafe extern "C" fn(*mut c_void);
-type MainloopPrepareFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type MainloopPollFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type MainloopDispatchFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type MainloopGetApiFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-
-type ContextNewFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-type ContextUnrefFn = unsafe extern "C" fn(*mut c_void);
-type ContextSetStateCbFn = unsafe extern "C" fn(*mut c_void, Option<PaNotifyCb>, *mut c_void);
-type ContextConnectFn =
-    unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *const c_void) -> c_int;
-type ContextDisconnectFn = unsafe extern "C" fn(*mut c_void);
-type ContextGetStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type ContextErrnoFn = unsafe extern "C" fn(*const c_void) -> c_int;
-
-type StreamNewFn = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_char,
-    *const PaSampleSpec,
-    *const c_void,
-) -> *mut c_void;
-type StreamUnrefFn = unsafe extern "C" fn(*mut c_void);
-type StreamSetStateCbFn = unsafe extern "C" fn(*mut c_void, Option<PaNotifyCb>, *mut c_void);
-type StreamSetReadCbFn = unsafe extern "C" fn(*mut c_void, Option<PaIoNotifyCb>, *mut c_void);
-type StreamSetWriteCbFn = unsafe extern "C" fn(*mut c_void, Option<PaIoNotifyCb>, *mut c_void);
-type StreamConnectRecordFn =
-    unsafe extern "C" fn(*mut c_void, *const c_char, *const PaBufferAttr, c_int) -> c_int;
-type StreamConnectPlaybackFn = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_char,
-    *const PaBufferAttr,
-    c_int,
-    *const c_void,
-    *mut c_void,
-) -> c_int;
-type StreamDisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamGetStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamPeekFn = unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut usize) -> c_int;
-type StreamDropFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamWritableSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
-type StreamWriteFn = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_void,
-    usize,
-    Option<unsafe extern "C" fn(*mut c_void)>,
-    i64,
-    c_int,
-) -> c_int;
-type StreamGetLatencyFn = unsafe extern "C" fn(*mut c_void, *mut u64, *mut c_int) -> c_int;
-type StreamGetDeviceNameFn = unsafe extern "C" fn(*const c_void) -> *const c_char;
-type PaStrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
-
-struct PulseApi {
-    _lib: ManuallyDrop<libloading::Library>,
-    ml_new: MainloopNewFn,
-    ml_free: MainloopFreeFn,
-    ml_prepare: MainloopPrepareFn,
-    ml_poll: MainloopPollFn,
-    ml_dispatch: MainloopDispatchFn,
-    ml_get_api: MainloopGetApiFn,
-    ctx_new: ContextNewFn,
-    ctx_unref: ContextUnrefFn,
-    ctx_set_state_cb: ContextSetStateCbFn,
-    ctx_connect: ContextConnectFn,
-    ctx_disconnect: ContextDisconnectFn,
-    ctx_get_state: ContextGetStateFn,
-    ctx_errno: ContextErrnoFn,
-    stream_new: StreamNewFn,
-    stream_unref: StreamUnrefFn,
-    stream_set_state_cb: StreamSetStateCbFn,
-    stream_set_read_cb: StreamSetReadCbFn,
-    stream_set_write_cb: StreamSetWriteCbFn,
-    stream_connect_record: StreamConnectRecordFn,
-    stream_connect_playback: StreamConnectPlaybackFn,
-    stream_disconnect: StreamDisconnectFn,
-    stream_get_state: StreamGetStateFn,
-    stream_peek: StreamPeekFn,
-    stream_drop: StreamDropFn,
-    stream_writable_size: StreamWritableSizeFn,
-    stream_write: StreamWriteFn,
-    stream_get_latency: StreamGetLatencyFn,
-    stream_get_device_name: StreamGetDeviceNameFn,
-    strerror: PaStrerrorFn,
-}
-
-// SAFETY: loaded function pointers remain valid for the process lifetime.
-unsafe impl Send for PulseApi {}
-unsafe impl Sync for PulseApi {}
-
-impl PulseApi {
-    fn get() -> Result<&'static Self, String> {
-        static API: OnceLock<Result<PulseApi, String>> = OnceLock::new();
-        match API.get_or_init(Self::load) {
-            Ok(api) => Ok(api),
-            Err(error) => Err(error.clone()),
-        }
-    }
-
-    fn load() -> Result<Self, String> {
-        // SAFETY: loading system PulseAudio client library (also provided by pipewire-pulse).
-        unsafe {
-            let lib = libloading::Library::new("libpulse.so.0")
-                .map_err(|_| tr!("Could not load libpulse.so.0"))?;
-            let load_sym = |name: &[u8]| {
-                lib.get::<*const c_void>(name)
-                    .map(|sym| *sym)
-                    .map_err(|e| format!("libpulse symbol: {e}"))
+unsafe extern "C" fn on_fx_state_changed(
+    data: *mut c_void,
+    _old: c_int,
+    new_state: c_int,
+    error: *const c_char,
+) {
+    // SAFETY: `data` points to heap-allocated `PipeWireFxState` dropped only after
+    // `pw_filter_destroy` and `pw_thread_loop_destroy`.
+    let state = unsafe { &*data.cast::<PipeWireFxState>() };
+    state.filter_state.store(new_state, Ordering::Release);
+    if new_state == PW_FILTER_STATE_ERROR {
+        if let Ok(mut slot) = state.last_error.try_lock() {
+            let msg = if error.is_null() {
+                tr!("PipeWire stream failed")
+            } else {
+                unsafe { CStr::from_ptr(error) }
+                    .to_string_lossy()
+                    .into_owned()
             };
-            macro_rules! sym {
-                ($name:literal, $ty:ty) => {
-                    std::mem::transmute::<*const c_void, $ty>(load_sym($name)?)
-                };
+            *slot = Some(msg);
+        }
+        state.alive.store(false, Ordering::Release);
+        WAKE.notify_all();
+    }
+    unsafe { (state.api.thread_loop_signal)(state.thread_loop, false) };
+}
+
+unsafe extern "C" fn on_fx_process(data: *mut c_void, position: *mut SpaIoPosition) {
+    if position.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `data` stays alive until after `pw_filter_destroy` returns, and
+        // `position` is valid for this RT cycle. No allocations or blocking locks here.
+        let state = unsafe { &*data.cast::<PipeWireFxState>() };
+        let clock = unsafe { &(*position).clock };
+        let frames = clock.duration as usize;
+        if frames == 0 {
+            return;
+        }
+        let graph_rate = clock.rate.denom;
+        let rate = if graph_rate > 0 {
+            state.actual_rate.store(graph_rate, Ordering::Relaxed);
+            f64::from(graph_rate)
+        } else {
+            f64::from(state.default_rate)
+        };
+        let in_ptr = if state.in_port.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { (state.api.filter_get_dsp_buffer)(state.in_port, frames as u32) }
+        };
+        let out_l_ptr = if state.out_l.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { (state.api.filter_get_dsp_buffer)(state.out_l, frames as u32) }
+        };
+        let out_r_ptr = if state.out_r.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { (state.api.filter_get_dsp_buffer)(state.out_r, frames as u32) }
+        };
+        let mut out_l = (!out_l_ptr.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts_mut(out_l_ptr.cast::<f32>(), frames) });
+        let mut out_r = (!out_r_ptr.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts_mut(out_r_ptr.cast::<f32>(), frames) });
+        let has_output = out_l.is_some() || out_r.is_some();
+
+        if in_ptr.is_null() {
+            if let Some(buf) = out_l.as_mut() {
+                buf.fill(0.0);
             }
-            Ok(Self {
-                ml_new: sym!(b"pa_mainloop_new\0", MainloopNewFn),
-                ml_free: sym!(b"pa_mainloop_free\0", MainloopFreeFn),
-                ml_prepare: sym!(b"pa_mainloop_prepare\0", MainloopPrepareFn),
-                ml_poll: sym!(b"pa_mainloop_poll\0", MainloopPollFn),
-                ml_dispatch: sym!(b"pa_mainloop_dispatch\0", MainloopDispatchFn),
-                ml_get_api: sym!(b"pa_mainloop_get_api\0", MainloopGetApiFn),
-                ctx_new: sym!(b"pa_context_new\0", ContextNewFn),
-                ctx_unref: sym!(b"pa_context_unref\0", ContextUnrefFn),
-                ctx_set_state_cb: sym!(b"pa_context_set_state_callback\0", ContextSetStateCbFn),
-                ctx_connect: sym!(b"pa_context_connect\0", ContextConnectFn),
-                ctx_disconnect: sym!(b"pa_context_disconnect\0", ContextDisconnectFn),
-                ctx_get_state: sym!(b"pa_context_get_state\0", ContextGetStateFn),
-                ctx_errno: sym!(b"pa_context_errno\0", ContextErrnoFn),
-                stream_new: sym!(b"pa_stream_new\0", StreamNewFn),
-                stream_unref: sym!(b"pa_stream_unref\0", StreamUnrefFn),
-                stream_set_state_cb: sym!(b"pa_stream_set_state_callback\0", StreamSetStateCbFn),
-                stream_set_read_cb: sym!(b"pa_stream_set_read_callback\0", StreamSetReadCbFn),
-                stream_set_write_cb: sym!(b"pa_stream_set_write_callback\0", StreamSetWriteCbFn),
-                stream_connect_record: sym!(b"pa_stream_connect_record\0", StreamConnectRecordFn),
-                stream_connect_playback: sym!(
-                    b"pa_stream_connect_playback\0",
-                    StreamConnectPlaybackFn
-                ),
-                stream_disconnect: sym!(b"pa_stream_disconnect\0", StreamDisconnectFn),
-                stream_get_state: sym!(b"pa_stream_get_state\0", StreamGetStateFn),
-                stream_peek: sym!(b"pa_stream_peek\0", StreamPeekFn),
-                stream_drop: sym!(b"pa_stream_drop\0", StreamDropFn),
-                stream_writable_size: sym!(b"pa_stream_writable_size\0", StreamWritableSizeFn),
-                stream_write: sym!(b"pa_stream_write\0", StreamWriteFn),
-                stream_get_latency: sym!(b"pa_stream_get_latency\0", StreamGetLatencyFn),
-                stream_get_device_name: sym!(b"pa_stream_get_device_name\0", StreamGetDeviceNameFn),
-                strerror: sym!(b"pa_strerror\0", PaStrerrorFn),
-                _lib: ManuallyDrop::new(lib),
-            })
+            if let Some(buf) = out_r.as_mut() {
+                buf.fill(0.0);
+            }
+            return;
         }
-    }
 
-    fn error_text(&self, code: c_int) -> String {
-        // SAFETY: `pa_strerror` returns a static NUL-terminated string.
-        let ptr = unsafe { (self.strerror)(code) };
-        if !ptr.is_null() {
-            // SAFETY: non-null static C string from libpulse.
-            return unsafe { CStr::from_ptr(ptr) }
-                .to_string_lossy()
-                .into_owned();
+        // SAFETY: PipeWire guarantees `frames` readable floats on a non-null DSP buffer.
+        let input = unsafe { std::slice::from_raw_parts(in_ptr.cast::<f32>(), frames) };
+        let processed = rack::process_with(
+            frames,
+            rate,
+            |i| input[i],
+            |i, sample| {
+                if let Some(buf) = out_l.as_mut() {
+                    buf[i] = sample;
+                }
+                if let Some(buf) = out_r.as_mut() {
+                    buf[i] = sample;
+                }
+            },
+        );
+        if !processed {
+            if let Some(buf) = out_l.as_mut() {
+                buf.copy_from_slice(input);
+            }
+            if let Some(buf) = out_r.as_mut() {
+                buf.copy_from_slice(input);
+            }
         }
-        format!("PulseAudio error {code}")
-    }
+        state.progress.touch_input();
+        if has_output {
+            state.progress.touch_output();
+        }
+    }));
 }
 
-unsafe extern "C" fn ignore_state(_: *mut c_void, _: *mut c_void) {}
-unsafe extern "C" fn ignore_io(_: *mut c_void, _: usize, _: *mut c_void) {}
+static FX_FILTER_EVENTS: PwFilterEvents = PwFilterEvents {
+    version: pipewire::PW_VERSION_FILTER_EVENTS,
+    destroy: None,
+    state_changed: Some(on_fx_state_changed),
+    io_changed: None,
+    param_changed: None,
+    add_buffer: None,
+    remove_buffer: None,
+    process: Some(on_fx_process),
+    drained: None,
+    command: None,
+};
 
-struct PulseSession {
-    api: &'static PulseApi,
-    mainloop: *mut c_void,
-    context: *mut c_void,
-    record: *mut c_void,
-    playback: *mut c_void,
-    record_device: Option<String>,
-    playback_device: Option<String>,
+struct PipeWireFxSession {
+    api: &'static PipeWireApi,
+    thread_loop: *mut c_void,
+    filter: *mut c_void,
+    links: Vec<PwLink>,
+    loop_started: bool,
+    actual_rate: Arc<AtomicU32>,
+    _state: Box<PipeWireFxState>,
 }
 
-fn latency_too_high(latency: u64, negative: c_int) -> bool {
-    negative == 0 && latency > OUTPUT_LATENCY_LIMIT
-}
+// SAFETY: constructed synchronously, torn down under the PipeWire thread loop lock
+// before releasing callback state.
+unsafe impl Send for PipeWireFxSession {}
 
-fn record_buffer_attr(frames: usize, in_channels: usize) -> PaBufferAttr {
-    let in_frag = (frames * in_channels * size_of::<f32>()) as u32;
-    PaBufferAttr {
-        maxlength: u32::MAX,
-        tlength: u32::MAX,
-        prebuf: u32::MAX,
-        minreq: u32::MAX,
-        fragsize: in_frag,
-    }
-}
-
-fn playback_buffer_attr(frames: usize) -> PaBufferAttr {
-    let out_block = (frames * 2 * size_of::<f32>()) as u32;
-    PaBufferAttr {
-        maxlength: u32::MAX,
-        tlength: out_block * 2,
-        prebuf: 0,
-        minreq: out_block,
-        fragsize: u32::MAX,
-    }
-}
-
-impl PulseSession {
+impl PipeWireFxSession {
     fn open(
-        api: &'static PulseApi,
         sink: &str,
         source: &str,
         rate: u32,
-        in_channels: usize,
         frames: usize,
-        stop: &AtomicBool,
+        alive: Arc<AtomicBool>,
+        progress: Arc<Progress>,
     ) -> Result<Self, String> {
-        let sink = CString::new(sink).map_err(|_| "invalid audio device name".to_owned())?;
-        let source = CString::new(source).map_err(|_| "invalid audio device name".to_owned())?;
-        let in_spec = PaSampleSpec {
-            format: PA_SAMPLE_FLOAT32NE,
-            rate,
-            channels: in_channels as u8,
-        };
-        let out_spec = PaSampleSpec {
-            format: PA_SAMPLE_FLOAT32NE,
-            rate,
-            channels: 2,
-        };
-        let in_attr = record_buffer_attr(frames, in_channels);
-        let out_attr = playback_buffer_attr(frames);
-        // SAFETY: all handles are owned by this session and freed in `Drop`.
+        let api = PipeWireApi::get().map_err(|_| tr!("Could not load libpipewire-0.3.so.0"))?;
+        let graph = pipewire::wait_for_nodes(
+            &[(source, PortKind::Source, 1), (sink, PortKind::Sink, 1)],
+            Duration::from_millis(500),
+        )?;
+        let (source_node_id, source_ports) = pipewire::resolve_source_ports(&graph, source)
+            .ok_or_else(|| tr!("Connect your MiniFuse 1"))?;
+        let source_port = source_ports[0].link_target();
+        let (sink_node_id, sink_ports) = pipewire::resolve_sink_ports(&graph, sink)
+            .ok_or_else(|| tr!("The output is not connected"))?;
+        let sink_port_l = sink_ports[0].link_target();
+        let sink_port_r = sink_ports.get(1).map(pipewire::PwPort::link_target);
+
+        let actual_rate = Arc::new(AtomicU32::new(0));
+        let last_error = Arc::new(Mutex::new(None));
+        // SAFETY: handles are owned by `session` and released in strict order in `Drop`.
         unsafe {
-            let mainloop = (api.ml_new)();
-            if mainloop.is_null() {
-                return Err(tr!("PulseAudio main loop failed"));
+            let thread_loop = (api.thread_loop_new)(c"vibefuse-fx-pw".as_ptr(), std::ptr::null());
+            if thread_loop.is_null() {
+                return Err(tr!("PipeWire stream failed"));
             }
+            let state = Box::new(PipeWireFxState {
+                api,
+                thread_loop,
+                in_port: std::ptr::null_mut(),
+                out_l: std::ptr::null_mut(),
+                out_r: std::ptr::null_mut(),
+                default_rate: rate,
+                actual_rate: Arc::clone(&actual_rate),
+                filter_state: AtomicI32::new(0),
+                alive: Arc::clone(&alive),
+                progress,
+                last_error: Arc::clone(&last_error),
+            });
             let mut session = Self {
                 api,
-                mainloop,
-                context: std::ptr::null_mut(),
-                record: std::ptr::null_mut(),
-                playback: std::ptr::null_mut(),
-                record_device: None,
-                playback_device: None,
+                thread_loop,
+                filter: std::ptr::null_mut(),
+                links: Vec::new(),
+                loop_started: false,
+                actual_rate,
+                _state: state,
             };
-            let loop_api = (api.ml_get_api)(mainloop);
-            if loop_api.is_null() {
-                return Err(session.error_text());
-            }
-            let context = (api.ctx_new)(loop_api, c"VibeFuse".as_ptr());
-            if context.is_null() {
-                return Err(session.error_text());
-            }
-            session.context = context;
-            (api.ctx_set_state_cb)(context, Some(ignore_state), std::ptr::null_mut());
-            if (api.ctx_connect)(
-                context,
-                std::ptr::null(),
-                PA_CONTEXT_NOFLAGS,
-                std::ptr::null(),
-            ) < 0
-            {
-                return Err(session.error_text());
-            }
-            session.wait_context(stop, Instant::now() + CONNECT_TIMEOUT)?;
 
-            let record = (api.stream_new)(
-                context,
-                c"VibeFuse Effects Input".as_ptr(),
-                &in_spec,
-                std::ptr::null(),
-            );
-            if record.is_null() {
-                return Err(session.error_text());
-            }
-            session.record = record;
-            (api.stream_set_state_cb)(record, Some(ignore_state), std::ptr::null_mut());
-            (api.stream_set_read_cb)(record, Some(ignore_io), std::ptr::null_mut());
-            if (api.stream_connect_record)(record, source.as_ptr(), &in_attr, STREAM_FLAGS) < 0 {
-                return Err(session.error_text());
-            }
-            session.wait_stream(record, stop, Instant::now() + CONNECT_TIMEOUT)?;
+            let latency = format!("{frames}/{rate}");
+            let filter_props = api.make_props(&[
+                ("media.type", "Audio"),
+                ("media.category", "Filter"),
+                ("media.role", "DSP"),
+                ("application.name", "VibeFuse"),
+                ("node.name", "vibefuse_effects"),
+                ("node.description", "VibeFuse Effects"),
+                ("node.latency", &latency),
+                ("node.autoconnect", "false"),
+            ])?;
 
-            let playback = (api.stream_new)(
-                context,
-                c"VibeFuse Effects Output".as_ptr(),
-                &out_spec,
-                std::ptr::null(),
+            (api.thread_loop_lock)(thread_loop);
+            let pw_loop = (api.thread_loop_get_loop)(thread_loop);
+            let state_ptr = (&raw mut *session._state).cast::<c_void>();
+            // `pw_filter_new_simple` takes ownership of `filter_props`.
+            let filter = (api.filter_new_simple)(
+                pw_loop,
+                c"VibeFuse Effects".as_ptr(),
+                filter_props,
+                &FX_FILTER_EVENTS,
+                state_ptr,
             );
-            if playback.is_null() {
-                return Err(session.error_text());
+            if filter.is_null() {
+                (api.thread_loop_unlock)(thread_loop);
+                return Err(tr!("PipeWire stream failed"));
             }
-            session.playback = playback;
-            (api.stream_set_state_cb)(playback, Some(ignore_state), std::ptr::null_mut());
-            (api.stream_set_write_cb)(playback, Some(ignore_io), std::ptr::null_mut());
-            if (api.stream_connect_playback)(
-                playback,
-                sink.as_ptr(),
-                &out_attr,
-                STREAM_FLAGS,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-            ) < 0
+            session.filter = filter;
+
+            let add_port = |direction: c_int, port_name: &str, channel: &str| {
+                let props = api.make_props(&[
+                    ("format.dsp", "32 bit float mono audio"),
+                    ("port.name", port_name),
+                    ("audio.channel", channel),
+                ])?;
+                // `pw_filter_add_port` takes ownership of `props`.
+                let port = (api.filter_add_port)(
+                    filter,
+                    direction,
+                    PW_FILTER_PORT_FLAG_MAP_BUFFERS,
+                    size_of::<usize>(),
+                    props,
+                    std::ptr::null(),
+                    0,
+                );
+                if port.is_null() {
+                    return Err(tr!("PipeWire stream failed"));
+                }
+                Ok(port)
+            };
+
+            session._state.in_port = match add_port(SPA_DIRECTION_INPUT, "input", "MONO") {
+                Ok(p) => p,
+                Err(err) => {
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(err);
+                }
+            };
+            session._state.out_l = match add_port(SPA_DIRECTION_OUTPUT, "output_FL", "FL") {
+                Ok(p) => p,
+                Err(err) => {
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(err);
+                }
+            };
+            session._state.out_r = match add_port(SPA_DIRECTION_OUTPUT, "output_FR", "FR") {
+                Ok(p) => p,
+                Err(err) => {
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(err);
+                }
+            };
+
+            if (api.filter_connect)(filter, PW_FILTER_FLAG_RT_PROCESS, std::ptr::null(), 0) < 0 {
+                (api.thread_loop_unlock)(thread_loop);
+                return Err(tr!("PipeWire stream failed"));
+            }
+            if (api.thread_loop_start)(thread_loop) < 0 {
+                (api.thread_loop_unlock)(thread_loop);
+                return Err(tr!("PipeWire stream failed"));
+            }
+            session.loop_started = true;
+
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            let my_node_id = loop {
+                if !alive.load(Ordering::Acquire) {
+                    let msg = last_error
+                        .try_lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .unwrap_or_else(|| tr!("PipeWire stream failed"));
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(msg);
+                }
+                let nid = (api.filter_get_node_id)(filter);
+                if session._state.filter_state.load(Ordering::Acquire) >= PW_FILTER_STATE_PAUSED
+                    && nid != PW_ID_ANY
+                {
+                    break nid;
+                }
+                if Instant::now() >= deadline {
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(tr!("PipeWire did not respond"));
+                }
+                (api.thread_loop_timed_wait)(thread_loop, 1);
+            };
+
+            let core = (api.filter_get_core)(filter);
+            if core.is_null() {
+                (api.thread_loop_unlock)(thread_loop);
+                return Err(tr!("PipeWire stream failed"));
+            }
+            let my_node = my_node_id.to_string();
+            let src_node = source_node_id.to_string();
+            let dst_node = sink_node_id.to_string();
+            let bound_count = Arc::new(AtomicUsize::new(0));
+            let mut desired = vec![
+                (
+                    src_node.as_str(),
+                    source_port.as_str(),
+                    my_node.as_str(),
+                    "input",
+                ),
+                (
+                    my_node.as_str(),
+                    "output_FL",
+                    dst_node.as_str(),
+                    sink_port_l.as_str(),
+                ),
+            ];
+            if let Some(ref right) = sink_port_r {
+                desired.push((
+                    my_node.as_str(),
+                    "output_FR",
+                    dst_node.as_str(),
+                    right.as_str(),
+                ));
+            }
+            let expected_links = desired.len();
+            for (on, op, in_n, ip) in desired {
+                match PwLink::create(
+                    api,
+                    thread_loop,
+                    core,
+                    on,
+                    op,
+                    in_n,
+                    ip,
+                    Arc::clone(&alive),
+                    Arc::clone(&bound_count),
+                    Arc::clone(&last_error),
+                    Some(wake_supervisor),
+                ) {
+                    Ok(link) => session.links.push(link),
+                    Err(err) => {
+                        (api.thread_loop_unlock)(thread_loop);
+                        return Err(err);
+                    }
+                }
+            }
+
+            while bound_count.load(Ordering::Acquire) < expected_links
+                || session._state.filter_state.load(Ordering::Acquire) < PW_FILTER_STATE_STREAMING
             {
-                return Err(session.error_text());
+                if !alive.load(Ordering::Acquire) {
+                    let msg = last_error
+                        .try_lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .unwrap_or_else(|| tr!("PipeWire stream failed"));
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(msg);
+                }
+                if Instant::now() >= deadline {
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(tr!("PipeWire did not respond"));
+                }
+                (api.thread_loop_timed_wait)(thread_loop, 1);
             }
-            session.wait_stream(playback, stop, Instant::now() + CONNECT_TIMEOUT)?;
-            session.record_device = session.stream_device_name(record);
-            session.playback_device = session.stream_device_name(playback);
+            (api.thread_loop_unlock)(thread_loop);
             Ok(session)
         }
     }
 
-    fn stream_device_name(&self, stream: *const c_void) -> Option<String> {
-        if stream.is_null() {
-            return None;
-        }
-        // SAFETY: `pa_stream_get_device_name` returns a borrowed NUL-terminated string or null.
-        let ptr = unsafe { (self.api.stream_get_device_name)(stream) };
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: non-null string valid while the stream stays connected on this thread.
-        Some(
-            unsafe { CStr::from_ptr(ptr) }
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-
-    fn error_text(&self) -> String {
-        let code = if self.context.is_null() {
-            0
-        } else {
-            // SAFETY: the context is live for the session.
-            unsafe { (self.api.ctx_errno)(self.context) }
-        };
-        if code <= 0 {
-            tr!("PulseAudio stream failed")
-        } else {
-            self.api.error_text(code)
-        }
-    }
-
-    fn pump(&self, timeout: Duration) -> Result<(), String> {
-        let micros = timeout.as_micros().min(i32::MAX as u128) as c_int;
-        // SAFETY: the main loop is owned by this session and used on one thread.
-        unsafe {
-            if (self.api.ml_prepare)(self.mainloop, micros) < 0
-                || (self.api.ml_poll)(self.mainloop) < 0
-                || (self.api.ml_dispatch)(self.mainloop) < 0
-            {
-                return Err(self.error_text());
-            }
-        }
-        Ok(())
-    }
-
-    fn wait_context(&self, stop: &AtomicBool, deadline: Instant) -> Result<(), String> {
-        loop {
-            // SAFETY: live context.
-            let state = unsafe { (self.api.ctx_get_state)(self.context) };
-            if state == PA_CONTEXT_READY {
-                return Ok(());
-            }
-            if matches!(state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
-                return Err(self.error_text());
-            }
-            if stop.load(Ordering::Relaxed) {
-                return Err("effects stream stopped".to_owned());
-            }
-            if Instant::now() >= deadline {
-                return Err(tr!("PulseAudio did not respond"));
-            }
-            self.pump(PUMP_TIMEOUT)?;
-        }
-    }
-
-    fn wait_stream(
-        &self,
-        stream: *mut c_void,
-        stop: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<(), String> {
-        loop {
-            // SAFETY: live stream.
-            let state = unsafe { (self.api.stream_get_state)(stream) };
-            if state == PA_STREAM_READY {
-                return Ok(());
-            }
-            if matches!(state, PA_STREAM_FAILED | PA_STREAM_TERMINATED) {
-                return Err(self.error_text());
-            }
-            if stop.load(Ordering::Relaxed) {
-                return Err("effects stream stopped".to_owned());
-            }
-            if Instant::now() >= deadline {
-                return Err(tr!("PulseAudio did not respond"));
-            }
-            self.pump(PUMP_TIMEOUT)?;
-        }
-    }
-
-    fn check_ready(&self) -> Result<(), String> {
-        // SAFETY: live handles owned by this session.
-        unsafe {
-            if (self.api.ctx_get_state)(self.context) != PA_CONTEXT_READY
-                || (self.api.stream_get_state)(self.record) != PA_STREAM_READY
-                || (self.api.stream_get_state)(self.playback) != PA_STREAM_READY
-            {
-                return Err(self.error_text());
-            }
-        }
-        Ok(())
-    }
-
-    fn run(
-        self,
-        rate: u32,
-        in_channels: usize,
-        frames: usize,
-        stop: &AtomicBool,
-        progress: &Progress,
-    ) -> Result<(), String> {
-        let rate_f64 = f64::from(rate);
-        let out_frame_bytes = 2 * size_of::<f32>();
-        let max_backlog_frames = rate as usize * 2;
-        let mut in_data: Vec<f32> = Vec::with_capacity(frames * in_channels * 4);
-        let mut in_pos = 0usize;
-        let mut out_data: Vec<f32> = Vec::with_capacity(frames * 2 * 4);
-        let mut out_pos = 0usize;
-        let mut block_out = vec![0.0f32; frames * 2];
-        let mut next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
-
-        while !stop.load(Ordering::Relaxed) {
-            self.pump(PUMP_TIMEOUT)?;
-            self.check_ready()?;
-
-            let mut real_read_bytes = 0usize;
-            loop {
-                let mut data: *const c_void = std::ptr::null();
-                let mut len = 0usize;
-                // SAFETY: live record stream; `data` is valid until `drop`.
-                let rc = unsafe { (self.api.stream_peek)(self.record, &mut data, &mut len) };
-                if rc < 0 {
-                    return Err(self.error_text());
-                }
-                if len == 0 {
-                    break;
-                }
-                let count = len / size_of::<f32>();
-                if data.is_null() {
-                    in_data.resize(in_data.len() + count, 0.0);
-                } else {
-                    // SAFETY: `peek` promises `len` readable bytes.
-                    let samples = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), count) };
-                    in_data.extend_from_slice(samples);
-                    real_read_bytes = real_read_bytes.saturating_add(len);
-                }
-                // SAFETY: pairs with the successful `peek`.
-                if unsafe { (self.api.stream_drop)(self.record) } < 0 {
-                    return Err(self.error_text());
-                }
-            }
-            if real_read_bytes > 0 {
-                progress.touch_input();
-            }
-            if (in_data.len().saturating_sub(in_pos)) / in_channels > max_backlog_frames {
-                return Err("effects input backlog too large".to_owned());
-            }
-
-            while in_data.len().saturating_sub(in_pos) >= frames * in_channels {
-                let start = in_pos;
-                let block = &in_data[start..start + frames * in_channels];
-                let processed = rack::process_with(
-                    frames,
-                    rate_f64,
-                    |i| block[i * in_channels],
-                    |i, sample| {
-                        block_out[i * 2] = sample;
-                        block_out[i * 2 + 1] = sample;
-                    },
-                );
-                if !processed {
-                    for i in 0..frames {
-                        let dry = block[i * in_channels];
-                        block_out[i * 2] = dry;
-                        block_out[i * 2 + 1] = dry;
-                    }
-                }
-                out_data.extend_from_slice(&block_out);
-                in_pos += frames * in_channels;
-            }
-            compact(&mut in_data, &mut in_pos);
-
-            let mut written = 0usize;
-            loop {
-                // SAFETY: live playback stream.
-                let writable = unsafe { (self.api.stream_writable_size)(self.playback) };
-                if writable == usize::MAX {
-                    return Err(self.error_text());
-                }
-                let pending = (out_data.len() - out_pos) * size_of::<f32>();
-                let bytes = writable.min(pending) / out_frame_bytes * out_frame_bytes;
-                if bytes == 0 {
-                    break;
-                }
-                // SAFETY: the slice has `bytes` readable bytes, copied by libpulse.
-                let rc = unsafe {
-                    (self.api.stream_write)(
-                        self.playback,
-                        out_data[out_pos..].as_ptr().cast(),
-                        bytes,
-                        None,
-                        0,
-                        PA_SEEK_RELATIVE,
-                    )
-                };
-                if rc < 0 {
-                    return Err(self.error_text());
-                }
-                out_pos += bytes / size_of::<f32>();
-                written = written.saturating_add(bytes);
-            }
-            if written > 0 {
-                progress.touch_output();
-            }
-            compact(&mut out_data, &mut out_pos);
-            if (out_data.len() - out_pos) / 2 > max_backlog_frames {
-                return Err("effects output backlog too large".to_owned());
-            }
-
-            if Instant::now() >= next_latency_check {
-                let mut latency = 0u64;
-                let mut negative: c_int = 0;
-                // SAFETY: live playback stream and output pointers.
-                let rc = unsafe {
-                    (self.api.stream_get_latency)(self.playback, &mut latency, &mut negative)
-                };
-                if rc >= 0 && latency_too_high(latency, negative) {
-                    return Err(format!(
-                        "effects playback latency is too high ({latency} us)"
-                    ));
-                }
-                if let (Some(expected), Some(actual)) =
-                    (&self.record_device, self.stream_device_name(self.record))
-                    && &actual != expected
-                {
-                    return Err(format!(
-                        "effects input stream moved from '{expected}' to '{actual}'"
-                    ));
-                }
-                if let (Some(expected), Some(actual)) = (
-                    &self.playback_device,
-                    self.stream_device_name(self.playback),
-                ) && &actual != expected
-                {
-                    return Err(format!(
-                        "effects output stream moved from '{expected}' to '{actual}'"
-                    ));
-                }
-                next_latency_check = Instant::now() + LATENCY_CHECK_PERIOD;
-            }
-        }
-        Ok(())
+    fn actual_rate(&self) -> u32 {
+        self.actual_rate.load(Ordering::Relaxed)
     }
 }
 
-impl Drop for PulseSession {
+impl Drop for PipeWireFxSession {
     fn drop(&mut self) {
-        // SAFETY: each live handle is disconnected and released once.
+        // SAFETY: strict teardown order prevents RT callbacks or proxy events from
+        // touching freed Rust allocations.
         unsafe {
-            for stream in [self.record, self.playback] {
-                if !stream.is_null() {
-                    (self.api.stream_disconnect)(stream);
-                    (self.api.stream_unref)(stream);
+            if !self.thread_loop.is_null() {
+                (self.api.thread_loop_lock)(self.thread_loop);
+                for link in &mut self.links {
+                    link.destroy(self.api);
                 }
-            }
-            if !self.context.is_null() {
-                (self.api.ctx_disconnect)(self.context);
-                (self.api.ctx_unref)(self.context);
-            }
-            if !self.mainloop.is_null() {
-                (self.api.ml_free)(self.mainloop);
+                self.links.clear();
+                if !self.filter.is_null() {
+                    (self.api.filter_destroy)(self.filter);
+                    self.filter = std::ptr::null_mut();
+                }
+                (self.api.thread_loop_unlock)(self.thread_loop);
+                if self.loop_started {
+                    (self.api.thread_loop_stop)(self.thread_loop);
+                    self.loop_started = false;
+                }
+                (self.api.thread_loop_destroy)(self.thread_loop);
+                self.thread_loop = std::ptr::null_mut();
             }
         }
-    }
-}
-
-fn compact(data: &mut Vec<f32>, pos: &mut usize) {
-    if *pos == 0 {
-        return;
-    }
-    if *pos >= data.len() {
-        data.clear();
-        *pos = 0;
-    } else if *pos >= 1024 {
-        let rest = data.len() - *pos;
-        data.copy_within(*pos.., 0);
-        data.truncate(rest);
-        *pos = 0;
     }
 }
 
@@ -820,241 +593,27 @@ pub fn status() -> Status {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SourceInfo {
-    pub name: String,
-    pub rate: u32,
-    pub channels: usize,
-}
-
-#[derive(Deserialize)]
-struct PactlDevice {
-    #[serde(default)]
+struct SourceInfo {
     name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    sample_specification: String,
-    #[serde(default)]
-    properties: HashMap<String, String>,
-}
-
-fn run_pactl(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("pactl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|_| tr!("PipeWire / PulseAudio is not available"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            tr!("PipeWire / PulseAudio is not available")
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    rate: u32,
 }
 
 fn list_sinks() -> Result<Vec<Output>, String> {
-    if let Ok(json) = run_pactl(&["-f", "json", "list", "sinks"])
-        && let Ok(mut outputs) = parse_pactl_sinks_json(&json)
-    {
-        outputs
-            .retain(|o| !crate::device::linux_mixer::INTERNAL_BUS_SINKS.contains(&o.id.as_str()));
-        outputs.sort_by_key(|o| o.name.to_lowercase());
-        return Ok(outputs);
-    }
-    let text = run_pactl(&["list", "sinks"])?;
-    let mut outputs = parse_pactl_sinks_text(&text);
-    outputs.retain(|o| !crate::device::linux_mixer::INTERNAL_BUS_SINKS.contains(&o.id.as_str()));
-    outputs.sort_by_key(|o| o.name.to_lowercase());
-    Ok(outputs)
-}
-
-fn find_minifuse_source() -> Result<Option<SourceInfo>, String> {
-    if let Ok(json) = run_pactl(&["-f", "json", "list", "sources"])
-        && let Ok(sources) = parse_pactl_sources_json(&json)
-    {
-        return Ok(sources);
-    }
-    let text = run_pactl(&["list", "sources"])?;
-    Ok(parse_pactl_sources_text(&text))
-}
-
-pub(crate) fn parse_pactl_sinks_json(json: &str) -> Result<Vec<Output>, serde_json::Error> {
-    let devices: Vec<PactlDevice> = serde_json::from_str(json)?;
-    Ok(devices
+    let graph = pipewire::query_graph().map_err(|_| tr!("PipeWire is not available"))?;
+    Ok(pipewire::list_audio_sinks(&graph)
         .into_iter()
-        .filter(|d| !d.name.is_empty())
-        .map(|d| Output {
-            name: if d.description.is_empty() {
-                d.name.clone()
-            } else {
-                d.description
-            },
-            id: d.name,
-        })
+        .map(|(id, name)| Output { id, name })
         .collect())
 }
 
-pub(crate) fn parse_pactl_sources_json(
-    json: &str,
-) -> Result<Option<SourceInfo>, serde_json::Error> {
-    let devices: Vec<PactlDevice> = serde_json::from_str(json)?;
-    Ok(find_minifuse_in_devices(&devices))
-}
-
-fn find_minifuse_in_devices(devices: &[PactlDevice]) -> Option<SourceInfo> {
-    devices
-        .iter()
-        .filter(|d| {
-            if d.name.is_empty()
-                || d.name.ends_with(".monitor")
-                || d.properties
-                    .get("device.class")
-                    .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
-            {
-                return false;
-            }
-            let vendor = d
-                .properties
-                .get("device.vendor.id")
-                .map(|v| v.trim_start_matches("0x"));
-            let product = d
-                .properties
-                .get("device.product.id")
-                .map(|v| v.trim_start_matches("0x"));
-            let id_match = vendor.is_some_and(|v| v.eq_ignore_ascii_case("1c75"))
-                && product.is_some_and(|p| p.eq_ignore_ascii_case("af80"));
-            let prop_match = |key: &str| {
-                d.properties
-                    .get(key)
-                    .is_some_and(|v| v.to_ascii_lowercase().contains("minifuse"))
-            };
-            let name_match = d.name.to_ascii_lowercase().contains("minifuse")
-                || d.description.to_ascii_lowercase().contains("minifuse")
-                || prop_match("device.product.name")
-                || prop_match("alsa.card_name");
-            id_match || name_match
-        })
-        .max_by_key(|d| {
-            let low = d.name.to_ascii_lowercase();
-            let desc = d.description.to_ascii_lowercase();
-            (
-                low.contains("__mic__") || desc.contains("mic/line/inst"),
-                !low.contains("line2") && !desc.contains("loopback"),
-            )
-        })
-        .map(|d| {
-            let (spec_rate, spec_channels) = parse_sample_spec(&d.sample_specification);
-            let rate = d
-                .properties
-                .get("audio.rate")
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|&r| r > 0)
-                .or(spec_rate)
-                .unwrap_or(DEFAULT_RATE);
-            let channels = d
-                .properties
-                .get("audio.channels")
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&c| c > 0)
-                .or(spec_channels)
-                .unwrap_or(2)
-                .clamp(1, 2);
-            SourceInfo {
-                name: d.name.clone(),
-                rate,
-                channels,
-            }
-        })
-}
-
-fn parse_sample_spec(spec: &str) -> (Option<u32>, Option<usize>) {
-    let mut rate = None;
-    let mut channels = None;
-    for token in spec.split_whitespace() {
-        if let Some(ch) = token
-            .strip_suffix("ch")
-            .and_then(|n| n.parse::<usize>().ok())
-            && ch > 0
-        {
-            channels = Some(ch);
-        } else if let Some(hz) = token.strip_suffix("Hz").and_then(|n| n.parse::<u32>().ok())
-            && hz > 0
-        {
-            rate = Some(hz);
-        }
-    }
-    (rate, channels)
-}
-
-pub(crate) fn parse_pactl_sinks_text(text: &str) -> Vec<Output> {
-    parse_pactl_devices_text(text, "Sink #")
-        .into_iter()
-        .filter(|d| !d.name.is_empty())
-        .map(|d| Output {
-            name: if d.description.is_empty() {
-                d.name.clone()
-            } else {
-                d.description
-            },
-            id: d.name,
-        })
-        .collect()
-}
-
-pub(crate) fn parse_pactl_sources_text(text: &str) -> Option<SourceInfo> {
-    let devices = parse_pactl_devices_text(text, "Source #");
-    find_minifuse_in_devices(&devices)
-}
-
-fn parse_pactl_devices_text(text: &str, header: &str) -> Vec<PactlDevice> {
-    let mut devices = Vec::new();
-    let mut current: Option<PactlDevice> = None;
-    let mut in_props = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with(header) {
-            if let Some(dev) = current.take() {
-                devices.push(dev);
-            }
-            current = Some(PactlDevice {
-                name: String::new(),
-                description: String::new(),
-                sample_specification: String::new(),
-                properties: HashMap::new(),
-            });
-            in_props = false;
-            continue;
-        }
-        let Some(dev) = current.as_mut() else {
-            continue;
-        };
-        if let Some(rest) = trimmed.strip_prefix("Name:") {
-            dev.name = rest.trim().to_owned();
-            in_props = false;
-        } else if let Some(rest) = trimmed.strip_prefix("Description:") {
-            dev.description = rest.trim().to_owned();
-            in_props = false;
-        } else if let Some(rest) = trimmed.strip_prefix("Sample Specification:") {
-            dev.sample_specification = rest.trim().to_owned();
-            in_props = false;
-        } else if trimmed == "Properties:" {
-            in_props = true;
-        } else if in_props && let Some((key, value)) = trimmed.split_once('=') {
-            let value = value.trim().trim_matches('"');
-            dev.properties
-                .insert(key.trim().to_owned(), value.to_owned());
-        } else if !trimmed.is_empty() && !line.starts_with("\t\t") {
-            in_props = false;
-        }
-    }
-    if let Some(dev) = current {
-        devices.push(dev);
-    }
-    devices
+fn find_minifuse_source() -> Result<Option<SourceInfo>, String> {
+    let graph = pipewire::query_graph().map_err(|_| tr!("PipeWire is not available"))?;
+    Ok(
+        pipewire::find_minifuse_source(&graph, "").map(|node| SourceInfo {
+            name: node.node_name.clone(),
+            rate: node.rate.unwrap_or(DEFAULT_RATE),
+        }),
+    )
 }
 
 fn run() {
@@ -1147,102 +706,49 @@ struct Running {
     sink: String,
     source: SourceInfo,
     rate: u32,
-    stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     progress: Arc<Progress>,
-    worker: Option<JoinHandle<()>>,
+    session: PipeWireFxSession,
 }
 
 impl Running {
     fn start(sink: &str, frames: usize) -> Result<Self, String> {
-        let api = PulseApi::get()?;
+        let _ = PipeWireApi::get().map_err(|_| tr!("Could not load libpipewire-0.3.so.0"))?;
         let sinks = list_sinks()?;
         if !sinks.iter().any(|s| s.id == sink) {
             return Err(tr!("The output is not connected"));
         }
         let source = find_minifuse_source()?.ok_or_else(|| tr!("Connect your MiniFuse 1"))?;
         let rate = source.rate;
-        let in_channels = source.channels;
-        let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let progress = Arc::new(Progress::new());
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let sink_name = sink.to_owned();
-        let source_name = source.name.clone();
-        let stop_flag = Arc::clone(&stop);
-        let alive_flag = Arc::clone(&alive);
-        let progress_flag = Arc::clone(&progress);
-        let worker = thread::Builder::new()
-            .name("vibefuse-effects-audio".into())
-            .spawn(move || {
-                let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    PulseSession::open(
-                        api,
-                        &sink_name,
-                        &source_name,
-                        rate,
-                        in_channels,
-                        frames,
-                        &stop_flag,
-                    )
-                }));
-                let session = match opened {
-                    Ok(Ok(session)) => session,
-                    Ok(Err(error)) => {
-                        let _ = ready_tx.send(Err(error));
-                        alive_flag.store(false, Ordering::Release);
-                        WAKE.notify_all();
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = ready_tx.send(Err(tr!("PulseAudio stream failed")));
-                        alive_flag.store(false, Ordering::Release);
-                        WAKE.notify_all();
-                        return;
-                    }
-                };
-                progress_flag.mark_ready();
-                if ready_tx.send(Ok(())).is_ok() {
-                    crate::device::linux_rt::promote_audio_thread();
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let _ = session.run(rate, in_channels, frames, &stop_flag, &progress_flag);
-                    }));
-                }
-                alive_flag.store(false, Ordering::Release);
-                WAKE.notify_all();
-            })
-            .map_err(|e| format!("effects audio thread: {e}"))?;
-
-        match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
-            Ok(Ok(())) => Ok(Self {
-                sink: sink.to_owned(),
-                source,
-                rate,
-                stop,
-                alive,
-                progress,
-                worker: Some(worker),
-            }),
-            Ok(Err(error)) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = worker.join();
-                Err(error)
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = worker.join();
-                Err(tr!("PulseAudio did not respond"))
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                stop.store(true, Ordering::Relaxed);
-                let _ = worker.join();
-                Err(tr!("PulseAudio stream failed"))
-            }
-        }
+        let session = PipeWireFxSession::open(
+            sink,
+            &source.name,
+            rate,
+            frames,
+            Arc::clone(&alive),
+            Arc::clone(&progress),
+        )?;
+        progress.mark_ready();
+        let observed = session.actual_rate();
+        let active_rate = if observed > 0 { observed } else { rate };
+        Ok(Self {
+            sink: sink.to_owned(),
+            source,
+            rate: active_rate,
+            alive,
+            progress,
+            session,
+        })
     }
 
     fn healthy(&self) -> bool {
         if !self.alive.load(Ordering::Acquire) || !self.progress.fresh(STALL_TIMEOUT) {
+            return false;
+        }
+        let observed = self.session.actual_rate();
+        if observed > 0 && observed != self.rate {
             return false;
         }
         let Ok(sinks) = list_sinks() else {
@@ -1255,32 +761,17 @@ impl Running {
     }
 }
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::offset_of;
 
     #[test]
-    fn pulse_abi_layouts_match_headers() {
-        assert_eq!(size_of::<PaSampleSpec>(), 12);
-        assert_eq!(offset_of!(PaSampleSpec, format), 0);
-        assert_eq!(offset_of!(PaSampleSpec, rate), 4);
-        assert_eq!(offset_of!(PaSampleSpec, channels), 8);
-        assert_eq!(size_of::<PaBufferAttr>(), 20);
-        assert_eq!(offset_of!(PaBufferAttr, maxlength), 0);
-        assert_eq!(offset_of!(PaBufferAttr, tlength), 4);
-        assert_eq!(offset_of!(PaBufferAttr, prebuf), 8);
-        assert_eq!(offset_of!(PaBufferAttr, minreq), 12);
-        assert_eq!(offset_of!(PaBufferAttr, fragsize), 16);
+    fn buffer_frames_validates_supported_sizes() {
+        assert_eq!(buffer_frames(None), DEFAULT_BUFFER_FRAMES);
+        assert_eq!(buffer_frames(Some(999)), DEFAULT_BUFFER_FRAMES);
+        for size in BUFFER_SIZES {
+            assert_eq!(buffer_frames(Some(size)), size);
+        }
     }
 
     #[test]
@@ -1306,157 +797,236 @@ mod tests {
     }
 
     #[test]
-    fn compact_keeps_pending_audio_in_order() {
-        let mut data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let mut pos = 3;
-        compact(&mut data, &mut pos);
-        assert_eq!((data.as_slice(), pos), (&[1.0, 2.0, 3.0, 4.0, 5.0][..], 3));
-        pos = 1024;
-        let mut data: Vec<f32> = (0..1030).map(|i| i as f32).collect();
-        compact(&mut data, &mut pos);
-        assert_eq!(data, (1024..1030).map(|i| i as f32).collect::<Vec<_>>());
-        assert_eq!(pos, 0);
-        let mut data = vec![1.0, 2.0];
-        let mut pos = 2;
-        compact(&mut data, &mut pos);
-        assert!(data.is_empty());
-        assert_eq!(pos, 0);
-    }
+    #[ignore = "needs a local PipeWire server"]
+    fn live_pipewire_fx_passes_audio_and_recovers_after_stall() {
+        use crate::device::pipewire::PwNodeProxy;
+        use crate::fx::graph::{AudioBuffers, AudioProcessor};
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
 
-    #[test]
-    fn parses_pactl_sinks_json() {
-        let json = r#"[
-            { "name": "auto_null", "description": "Dummy Output" },
-            { "name": "alsa_output.mf1", "description": "" }
-        ]"#;
-        let parsed = parse_pactl_sinks_json(json).unwrap();
-        assert_eq!(
-            parsed,
-            vec![
-                Output {
-                    id: "auto_null".into(),
-                    name: "Dummy Output".into(),
-                },
-                Output {
-                    id: "alsa_output.mf1".into(),
-                    name: "alsa_output.mf1".into(),
-                },
-            ]
-        );
-    }
+        struct StallOnceGain {
+            gain: f32,
+            stall: Arc<AtomicBool>,
+        }
 
-    #[test]
-    fn finds_minifuse_source_skipping_monitors() {
-        let json = r#"[
-            {
-                "name": "alsa_output.usb-Arturia_MiniFuse_1-00.analog-stereo.monitor",
-                "description": "Monitor of MiniFuse 1",
-                "sample_specification": "float32le 2ch 48000Hz",
-                "properties": {
-                    "device.class": "monitor",
-                    "device.vendor.id": "1c75",
-                    "device.product.id": "af80"
+        impl AudioProcessor for StallOnceGain {
+            fn activate(&mut self, _: f64, _: usize, _: usize) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn process(&mut self, buffers: &mut AudioBuffers<'_>) {
+                if self.stall.swap(false, Ordering::AcqRel) {
+                    thread::sleep(Duration::from_millis(50));
                 }
-            },
-            {
-                "name": "alsa_input.usb-ARTURIA_MiniFuse_1_8831400564280731-00.HiFi__Line2__source",
-                "description": "MiniFuse 1 Loopback L/R",
-                "sample_specification": "float32le 2ch 48000Hz",
-                "properties": {
-                    "device.vendor.id": "0x1c75",
-                    "device.product.id": "0xaf80",
-                    "audio.rate": "48000",
-                    "audio.channels": "2"
-                }
-            },
-            {
-                "name": "alsa_input.usb-ARTURIA_MiniFuse_1_8831400564280731-00.HiFi__Mic__source",
-                "description": "MiniFuse 1 Mic/Line/Inst 1 (L)",
-                "sample_specification": "float32le 1ch 48000Hz",
-                "properties": {
-                    "device.vendor.id": "0x1c75",
-                    "device.product.id": "0xaf80",
-                    "audio.rate": "48000",
-                    "audio.channels": "1"
+                for ch in 0..buffers.channel_count() {
+                    for sample in buffers.channel(ch) {
+                        *sample *= self.gain;
+                    }
                 }
             }
-        ]"#;
-        assert_eq!(
-            parse_pactl_sources_json(json).unwrap(),
-            Some(SourceInfo {
-                name: "alsa_input.usb-ARTURIA_MiniFuse_1_8831400564280731-00.HiFi__Mic__source"
-                    .into(),
-                rate: 48_000,
-                channels: 1,
-            })
+        }
+
+        struct RackGuard;
+        impl Drop for RackGuard {
+            fn drop(&mut self) {
+                rack::set_enabled(false);
+                rack::lock().inserts.clear();
+            }
+        }
+
+        let frames =
+            std::env::var("VIBEFUSE_TEST_FRAMES").map_or(128, |value| value.parse().unwrap());
+        let pfx = format!("vf_fx_test_{}_{}", std::process::id(), frames);
+        let in_sink = format!("{pfx}_in");
+        let out_sink = format!("{pfx}_out");
+        let api = PipeWireApi::get().unwrap();
+        let node_alive = Arc::new(AtomicBool::new(true));
+        let last_error = Arc::new(Mutex::new(None));
+        let bound = Arc::new(AtomicUsize::new(0));
+
+        let (tl, ctx, core, nodes) = unsafe {
+            let tl = (api.thread_loop_new)(c"vf-fx-test-nodes".as_ptr(), std::ptr::null());
+            assert!(!tl.is_null());
+            let ctx = (api.context_new)((api.thread_loop_get_loop)(tl), std::ptr::null_mut(), 0);
+            assert!(!ctx.is_null());
+            (api.thread_loop_lock)(tl);
+            let core = (api.context_connect)(ctx, std::ptr::null_mut(), 0);
+            assert!(!core.is_null());
+            let nodes = vec![
+                PwNodeProxy::create_adapter(
+                    api,
+                    tl,
+                    core,
+                    &[
+                        ("factory.name", "support.null-audio-sink"),
+                        ("node.name", in_sink.as_str()),
+                        ("node.description", "FX Test Input"),
+                        ("media.class", "Audio/Sink"),
+                        ("audio.channels", "2"),
+                        ("audio.position", "FL,FR"),
+                    ],
+                    Arc::clone(&node_alive),
+                    Arc::clone(&bound),
+                    Arc::clone(&last_error),
+                )
+                .unwrap(),
+                PwNodeProxy::create_adapter(
+                    api,
+                    tl,
+                    core,
+                    &[
+                        ("factory.name", "support.null-audio-sink"),
+                        ("node.name", out_sink.as_str()),
+                        ("node.description", "FX Test Output"),
+                        ("media.class", "Audio/Sink"),
+                        ("audio.channels", "2"),
+                        ("audio.position", "FL,FR"),
+                    ],
+                    Arc::clone(&node_alive),
+                    Arc::clone(&bound),
+                    Arc::clone(&last_error),
+                )
+                .unwrap(),
+            ];
+            assert_eq!((api.thread_loop_start)(tl), 0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while bound.load(Ordering::Acquire) < 2 {
+                assert!(node_alive.load(Ordering::Acquire), "test sink failed");
+                assert!(Instant::now() < deadline, "test sink bind timed out");
+                (api.thread_loop_timed_wait)(tl, 1);
+            }
+            (api.thread_loop_unlock)(tl);
+            (tl, ctx, core, nodes)
+        };
+
+        let _turn = rack::tests::TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let stall = Arc::new(AtomicBool::new(false));
+        let _guard = RackGuard;
+        {
+            let mut r = rack::lock();
+            r.inserts = vec![rack::Insert::new(
+                1,
+                Box::new(StallOnceGain {
+                    gain: 2.0,
+                    stall: Arc::clone(&stall),
+                }),
+                false,
+                false,
+            )];
+            assert!(r.activate(48_000.0).is_empty());
+        }
+        rack::set_enabled(true);
+
+        let stop_feed = Arc::new(AtomicBool::new(false));
+        let stop_feed_flag = Arc::clone(&stop_feed);
+        let in_target = in_sink.clone();
+        let feeder = thread::spawn(move || {
+            let mut child = Command::new("pw-cat")
+                .args([
+                    "--playback",
+                    "--target",
+                    &in_target,
+                    "--rate=48000",
+                    "--channels=2",
+                    "--format=f32",
+                    "--raw",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut chunk = Vec::with_capacity(4800 * 8);
+            for _ in 0..4800 {
+                chunk.extend_from_slice(&0.125f32.to_le_bytes());
+                chunk.extend_from_slice(&0.125f32.to_le_bytes());
+            }
+            while !stop_feed_flag.load(Ordering::Relaxed) {
+                if stdin.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let progress = Arc::new(Progress::new());
+        let addr = format!("{in_sink}.monitor");
+        let session = PipeWireFxSession::open(
+            &out_sink,
+            &addr,
+            48_000,
+            frames,
+            Arc::clone(&alive),
+            Arc::clone(&progress),
+        )
+        .unwrap();
+
+        let mut capture = Command::new("pw-cat")
+            .args([
+                "--record",
+                "--target",
+                &out_sink,
+                "--rate=48000",
+                "--channels=2",
+                "--format=f32",
+                "--raw",
+                "-P",
+                "{ stream.capture.sink=true }",
+                "-",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = capture.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            let mut audio = Vec::new();
+            let _ = stdout.read_to_end(&mut audio);
+            audio
+        });
+
+        thread::sleep(Duration::from_millis(600));
+        stall.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(1_600));
+
+        stop_feed.store(true, Ordering::Relaxed);
+        let _ = capture.kill();
+        let _ = capture.wait();
+        feeder.join().unwrap();
+        let audio = reader.join().unwrap();
+        assert!(alive.load(Ordering::Acquire), "PipeWire filter died");
+        assert!(
+            progress.fresh(STALL_TIMEOUT),
+            "PipeWire filter stopped progressing"
         );
-    }
+        assert_eq!(session.actual_rate(), 48_000);
+        drop(session);
 
-    #[test]
-    fn parses_pactl_text_fallback() {
-        let sinks = "\
-Sink #42
-\tState: SUSPENDED
-\tName: alsa_output.test
-\tDescription: Test Sink
-\tSample Specification: float32le 2ch 48000Hz
-\tProperties:
-\t\tnode.name = \"alsa_output.test\"
-";
-        assert_eq!(
-            parse_pactl_sinks_text(sinks),
-            vec![Output {
-                id: "alsa_output.test".into(),
-                name: "Test Sink".into(),
-            }]
+        unsafe {
+            (api.thread_loop_lock)(tl);
+            for mut node in nodes {
+                node.destroy(api);
+            }
+            (api.core_disconnect)(core);
+            (api.context_destroy)(ctx);
+            (api.thread_loop_unlock)(tl);
+            (api.thread_loop_stop)(tl);
+            (api.thread_loop_destroy)(tl);
+        }
+
+        let samples = audio.as_chunks::<4>().0;
+        assert!(samples.len() >= 96_000, "not enough audio captured");
+        let audible = samples[samples.len() - 96_000..]
+            .iter()
+            .filter(|sample| (f32::from_le_bytes(**sample) - 0.25).abs() < 0.03)
+            .count();
+        assert!(
+            audible >= 81_600,
+            "only {audible}/96000 processed samples near 0.25 on output"
         );
-
-        let sources = "\
-Source #10
-\tName: minifuse.monitor
-\tDescription: Monitor of MiniFuse 1
-\tSample Specification: s32le 2ch 48000Hz
-\tProperties:
-\t\tdevice.class = \"monitor\"
-Source #11
-\tName: alsa_input.usb-Arturia_MiniFuse_1-00
-\tDescription: MiniFuse 1
-\tSample Specification: s32le 2ch 44100Hz
-\tProperties:
-\t\tdevice.product.name = \"MiniFuse 1\"
-";
-        assert_eq!(
-            parse_pactl_sources_text(sources),
-            Some(SourceInfo {
-                name: "alsa_input.usb-Arturia_MiniFuse_1-00".into(),
-                rate: 44_100,
-                channels: 2,
-            })
-        );
-    }
-
-    #[test]
-    fn negative_latency_is_not_treated_as_overflow() {
-        assert!(!latency_too_high(OUTPUT_LATENCY_LIMIT + 1, 1));
-        assert!(!latency_too_high(OUTPUT_LATENCY_LIMIT, 0));
-        assert!(latency_too_high(OUTPUT_LATENCY_LIMIT + 1, 0));
-    }
-
-    #[test]
-    fn stream_flags_prevent_silent_rerouting() {
-        assert_ne!(STREAM_FLAGS & PA_STREAM_DONT_MOVE, 0);
-    }
-
-    #[test]
-    fn playback_buffer_uses_two_blocks() {
-        let playback = playback_buffer_attr(64);
-        assert_eq!(playback.maxlength, u32::MAX);
-        assert_eq!(playback.prebuf, 0);
-        assert_eq!(playback.tlength, playback.minreq * 2);
-        assert_eq!(playback.minreq, (64 * 2 * size_of::<f32>()) as u32);
-
-        let record = record_buffer_attr(64, 1);
-        assert_eq!(record.maxlength, u32::MAX);
-        assert_eq!(record.fragsize, (64 * size_of::<f32>()) as u32);
     }
 }

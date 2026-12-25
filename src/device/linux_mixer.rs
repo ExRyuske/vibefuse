@@ -1,25 +1,27 @@
-//! PipeWire software mixer for Linux, giving the same 3 mixes and virtual
-//! devices as Arturia's Windows driver (`sls.rs`):
+//! Native PipeWire software mixer for Linux, giving the same 3 mixes and
+//! virtual devices as Arturia's Windows driver (`sls.rs`):
 //!
-//! - Playback sinks: `VibeFuse Main 1/2`, `VibeFuse Virtual 3/4`,
-//!   `VibeFuse Virtual 5/6`, `VibeFuse Virtual 7/8`.
-//! - Capture sources: `VibeFuse Mix 3/4`, `VibeFuse Mix 5/6`,
-//!   `VibeFuse Loopback Main 7/8` (mirror of Monitor & Phones).
+//! - Playback sinks (`Audio/Sink`): `VibeFuse Main 1/2`,
+//!   `VibeFuse Virtual 3/4`, `VibeFuse Virtual 5/6`, `VibeFuse Virtual 7/8`.
+//! - Capture sources (`Audio/Source/Virtual`): `VibeFuse Mix 3/4`,
+//!   `VibeFuse Mix 5/6`, `VibeFuse Loopback Main 7/8` (mirror of Monitor & Phones).
 //!
-//! Virtual nodes are managed via `pactl` (PipeWire's PulseAudio layer) and
-//! mixed in real time via dynamically loaded `libpulse.so.0` async streams and
-//! lock-free `rtrb` ring buffers — no extra build headers or crates required.
+//! All virtual nodes are created directly via `libpipewire-0.3.so.0` with
+//! `object.linger = "false"` and mixed in-graph inside a single real-time
+//! `pw_filter` callback — no PulseAudio layer, no ringbuffers, no extra build
+//! headers or crates required.
 
-use std::collections::HashMap;
-use std::ffi::{CString, c_char, c_int, c_void};
-use std::mem::{ManuallyDrop, size_of};
-use std::process::{Command, Stdio};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use rtrb::{Consumer, Producer, RingBuffer};
-use serde::Deserialize;
-
+use super::pipewire::{
+    self, PW_FILTER_FLAG_RT_PROCESS, PW_FILTER_PORT_FLAG_MAP_BUFFERS, PW_FILTER_STATE_ERROR,
+    PW_FILTER_STATE_PAUSED, PW_ID_ANY, PipeWireApi, PortKind, PwFilterEvents, PwLink, PwNodeProxy,
+    SPA_DIRECTION_INPUT, SPA_DIRECTION_OUTPUT, SpaHook, SpaIoPosition,
+};
 use super::{Error, Result};
 
 const MAGIC: u32 = 0x4D;
@@ -30,13 +32,12 @@ const PROPERTY_METERS: u32 = 301;
 
 const IN_CHANNELS: usize = 9;
 const OUT_CHANNELS: usize = 6;
-const INPUT_STREAMS: usize = 5;
-const OUTPUT_BUSES: usize = 3;
+const MIXER_PW_OUT_PORTS: usize = 8;
 const UNITY: f32 = 16_777_216.0;
 const DEFAULT_BUFFER_FRAMES: usize = 256;
 const DEFAULT_RATE: u32 = 48_000;
-const MAX_RING_FRAMES: usize = 8192;
 const METER_FLOOR_CENTI_DB: i16 = -12_000;
+const MIXER_PW_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 static TARGET_BUFFER_FRAMES: AtomicUsize = AtomicUsize::new(DEFAULT_BUFFER_FRAMES);
 
@@ -48,42 +49,6 @@ fn target_buffer_frames() -> usize {
     TARGET_BUFFER_FRAMES.load(Ordering::Relaxed)
 }
 
-fn backlog_drop_frames(
-    avail_samples: usize,
-    total_frames: usize,
-    channels: usize,
-    buffer_frames: usize,
-) -> usize {
-    let max_frames = (total_frames * 2).max(buffer_frames * 2);
-    let avail_frames = avail_samples / channels;
-    if avail_frames > max_frames {
-        avail_frames - total_frames
-    } else {
-        0
-    }
-}
-
-const PA_CONTEXT_NOFLAGS: c_int = 0;
-const PA_CONTEXT_READY: c_int = 4;
-const PA_CONTEXT_FAILED: c_int = 5;
-const PA_CONTEXT_TERMINATED: c_int = 6;
-const PA_STREAM_READY: c_int = 2;
-const PA_STREAM_FAILED: c_int = 3;
-const PA_STREAM_TERMINATED: c_int = 4;
-const PA_STREAM_DONT_MOVE: c_int = 0x0200;
-const PA_STREAM_ADJUST_LATENCY: c_int = 0x2000;
-const PA_SEEK_RELATIVE: c_int = 0;
-#[cfg(target_endian = "big")]
-const PA_SAMPLE_FLOAT32NE: c_int = 6;
-#[cfg(not(target_endian = "big"))]
-const PA_SAMPLE_FLOAT32NE: c_int = 5;
-
-pub(crate) const INTERNAL_BUS_SINKS: [&str; 3] = [
-    "vibefuse_mix34_bus",
-    "vibefuse_mix56_bus",
-    "vibefuse_loopback78_bus",
-];
-
 const VIRTUAL_SINKS: [(&str, &str); 4] = [
     ("vibefuse_main", "VibeFuse Main 1/2"),
     ("vibefuse_virt34", "VibeFuse Virtual 3/4"),
@@ -91,185 +56,11 @@ const VIRTUAL_SINKS: [(&str, &str); 4] = [
     ("vibefuse_virt78", "VibeFuse Virtual 7/8"),
 ];
 
-const VIRTUAL_SOURCES: [(&str, &str, &str); 3] = [
-    ("vibefuse_mix34_bus", "vibefuse_mix34", "VibeFuse Mix 3/4"),
-    ("vibefuse_mix56_bus", "vibefuse_mix56", "VibeFuse Mix 5/6"),
-    (
-        "vibefuse_loopback78_bus",
-        "vibefuse_loopback78",
-        "VibeFuse Loopback Main 7/8",
-    ),
+const VIRTUAL_SOURCES: [(&str, &str); 3] = [
+    ("vibefuse_mix34", "VibeFuse Mix 3/4"),
+    ("vibefuse_mix56", "VibeFuse Mix 5/6"),
+    ("vibefuse_loopback78", "VibeFuse Loopback Main 7/8"),
 ];
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaSampleSpec {
-    format: c_int,
-    rate: u32,
-    channels: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaBufferAttr {
-    maxlength: u32,
-    tlength: u32,
-    prebuf: u32,
-    minreq: u32,
-    fragsize: u32,
-}
-
-type PaContextNotifyCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
-type PaStreamNotifyCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
-type PaStreamRequestCb = unsafe extern "C" fn(*mut c_void, usize, *mut c_void);
-
-type MainloopNewFn = unsafe extern "C" fn() -> *mut c_void;
-type MainloopStartFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type MainloopStopFn = unsafe extern "C" fn(*mut c_void);
-type MainloopFreeFn = unsafe extern "C" fn(*mut c_void);
-type MainloopLockFn = unsafe extern "C" fn(*mut c_void);
-type MainloopUnlockFn = unsafe extern "C" fn(*mut c_void);
-type MainloopWaitFn = unsafe extern "C" fn(*mut c_void);
-type MainloopSignalFn = unsafe extern "C" fn(*mut c_void, c_int);
-type MainloopGetApiFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
-
-type ContextNewFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-type ContextUnrefFn = unsafe extern "C" fn(*mut c_void);
-type ContextSetStateCbFn =
-    unsafe extern "C" fn(*mut c_void, Option<PaContextNotifyCb>, *mut c_void);
-type ContextConnectFn =
-    unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *const c_void) -> c_int;
-type ContextDisconnectFn = unsafe extern "C" fn(*mut c_void);
-type ContextGetStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-type StreamNewFn = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_char,
-    *const PaSampleSpec,
-    *const c_void,
-) -> *mut c_void;
-type StreamUnrefFn = unsafe extern "C" fn(*mut c_void);
-type StreamSetStateCbFn = unsafe extern "C" fn(*mut c_void, Option<PaStreamNotifyCb>, *mut c_void);
-type StreamSetReadCbFn = unsafe extern "C" fn(*mut c_void, Option<PaStreamRequestCb>, *mut c_void);
-type StreamSetWriteCbFn = unsafe extern "C" fn(*mut c_void, Option<PaStreamRequestCb>, *mut c_void);
-type StreamConnectRecordFn =
-    unsafe extern "C" fn(*mut c_void, *const c_char, *const PaBufferAttr, c_int) -> c_int;
-type StreamConnectPlaybackFn = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_char,
-    *const PaBufferAttr,
-    c_int,
-    *const c_void,
-    *mut c_void,
-) -> c_int;
-type StreamDisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamGetStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamPeekFn = unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut usize) -> c_int;
-type StreamDropFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type StreamWriteFn = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_void,
-    usize,
-    Option<unsafe extern "C" fn(*mut c_void)>,
-    i64,
-    c_int,
-) -> c_int;
-
-struct PulseAsyncApi {
-    _lib: ManuallyDrop<libloading::Library>,
-    ml_new: MainloopNewFn,
-    ml_start: MainloopStartFn,
-    ml_stop: MainloopStopFn,
-    ml_free: MainloopFreeFn,
-    ml_lock: MainloopLockFn,
-    ml_unlock: MainloopUnlockFn,
-    ml_wait: MainloopWaitFn,
-    ml_signal: MainloopSignalFn,
-    ml_get_api: MainloopGetApiFn,
-    ctx_new: ContextNewFn,
-    ctx_unref: ContextUnrefFn,
-    ctx_set_state_cb: ContextSetStateCbFn,
-    ctx_connect: ContextConnectFn,
-    ctx_disconnect: ContextDisconnectFn,
-    ctx_get_state: ContextGetStateFn,
-    stream_new: StreamNewFn,
-    stream_unref: StreamUnrefFn,
-    stream_set_state_cb: StreamSetStateCbFn,
-    stream_set_read_cb: StreamSetReadCbFn,
-    stream_set_write_cb: StreamSetWriteCbFn,
-    stream_connect_record: StreamConnectRecordFn,
-    stream_connect_playback: StreamConnectPlaybackFn,
-    stream_disconnect: StreamDisconnectFn,
-    stream_get_state: StreamGetStateFn,
-    stream_peek: StreamPeekFn,
-    stream_drop: StreamDropFn,
-    stream_write: StreamWriteFn,
-}
-
-// SAFETY: loaded function pointers remain valid for the process lifetime.
-unsafe impl Send for PulseAsyncApi {}
-unsafe impl Sync for PulseAsyncApi {}
-
-impl PulseAsyncApi {
-    fn get() -> std::result::Result<&'static Self, String> {
-        static API: OnceLock<std::result::Result<PulseAsyncApi, String>> = OnceLock::new();
-        match API.get_or_init(Self::load) {
-            Ok(api) => Ok(api),
-            Err(err) => Err(err.clone()),
-        }
-    }
-
-    fn load() -> std::result::Result<Self, String> {
-        // SAFETY: loading system libpulse.so.0 (provided by pipewire-pulse / PulseAudio).
-        unsafe {
-            let lib = libloading::Library::new("libpulse.so.0")
-                .map_err(|e| format!("libpulse.so.0: {e}"))?;
-            let sym_ptr = |name: &[u8]| {
-                lib.get::<*const c_void>(name)
-                    .map(|s| *s)
-                    .map_err(|e| format!("libpulse symbol: {e}"))
-            };
-            macro_rules! sym {
-                ($name:literal, $ty:ty) => {
-                    std::mem::transmute::<*const c_void, $ty>(sym_ptr($name)?)
-                };
-            }
-            Ok(Self {
-                ml_new: sym!(b"pa_threaded_mainloop_new\0", MainloopNewFn),
-                ml_start: sym!(b"pa_threaded_mainloop_start\0", MainloopStartFn),
-                ml_stop: sym!(b"pa_threaded_mainloop_stop\0", MainloopStopFn),
-                ml_free: sym!(b"pa_threaded_mainloop_free\0", MainloopFreeFn),
-                ml_lock: sym!(b"pa_threaded_mainloop_lock\0", MainloopLockFn),
-                ml_unlock: sym!(b"pa_threaded_mainloop_unlock\0", MainloopUnlockFn),
-                ml_wait: sym!(b"pa_threaded_mainloop_wait\0", MainloopWaitFn),
-                ml_signal: sym!(b"pa_threaded_mainloop_signal\0", MainloopSignalFn),
-                ml_get_api: sym!(b"pa_threaded_mainloop_get_api\0", MainloopGetApiFn),
-                ctx_new: sym!(b"pa_context_new\0", ContextNewFn),
-                ctx_unref: sym!(b"pa_context_unref\0", ContextUnrefFn),
-                ctx_set_state_cb: sym!(b"pa_context_set_state_callback\0", ContextSetStateCbFn),
-                ctx_connect: sym!(b"pa_context_connect\0", ContextConnectFn),
-                ctx_disconnect: sym!(b"pa_context_disconnect\0", ContextDisconnectFn),
-                ctx_get_state: sym!(b"pa_context_get_state\0", ContextGetStateFn),
-                stream_new: sym!(b"pa_stream_new\0", StreamNewFn),
-                stream_unref: sym!(b"pa_stream_unref\0", StreamUnrefFn),
-                stream_set_state_cb: sym!(b"pa_stream_set_state_callback\0", StreamSetStateCbFn),
-                stream_set_read_cb: sym!(b"pa_stream_set_read_callback\0", StreamSetReadCbFn),
-                stream_set_write_cb: sym!(b"pa_stream_set_write_callback\0", StreamSetWriteCbFn),
-                stream_connect_record: sym!(b"pa_stream_connect_record\0", StreamConnectRecordFn),
-                stream_connect_playback: sym!(
-                    b"pa_stream_connect_playback\0",
-                    StreamConnectPlaybackFn
-                ),
-                stream_disconnect: sym!(b"pa_stream_disconnect\0", StreamDisconnectFn),
-                stream_get_state: sym!(b"pa_stream_get_state\0", StreamGetStateFn),
-                stream_peek: sym!(b"pa_stream_peek\0", StreamPeekFn),
-                stream_drop: sym!(b"pa_stream_drop\0", StreamDropFn),
-                stream_write: sym!(b"pa_stream_write\0", StreamWriteFn),
-                _lib: ManuallyDrop::new(lib),
-            })
-        }
-    }
-}
 
 fn map_input_channel(kind: u8, index: u8) -> Option<usize> {
     match (kind, index) {
@@ -429,801 +220,462 @@ impl MixerMatrix {
     }
 }
 
-struct InputCtx {
-    api: &'static PulseAsyncApi,
-    producer: Producer<f32>,
+struct MixerEndpoints<'a> {
+    hw_sink: &'a str,
+    hw_source: &'a str,
+    virtual_sinks: [&'a str; 4],
+    virtual_sources: [&'a str; 3],
 }
 
-struct BusOutCtx {
-    api: &'static PulseAsyncApi,
-    consumer: Consumer<f32>,
-    scratch: Vec<f32>,
-    buffer_frames: usize,
-}
-
-struct OutputCtx {
-    api: &'static PulseAsyncApi,
+struct PipeWireMixerState {
+    api: &'static PipeWireApi,
+    thread_loop: *mut c_void,
     matrix: Arc<MixerMatrix>,
-    consumers: [Consumer<f32>; INPUT_STREAMS],
-    input_channels: [usize; INPUT_STREAMS],
-    bus_producers: [Producer<f32>; OUTPUT_BUSES],
-    scratch_in: [[f32; 2]; INPUT_STREAMS],
-    master_buf: Vec<f32>,
-    buffer_frames: usize,
-}
-
-struct NotifyCtx {
-    api: &'static PulseAsyncApi,
-    mainloop: *mut c_void,
+    in_ports: [*mut c_void; IN_CHANNELS],
+    out_ports: [*mut c_void; MIXER_PW_OUT_PORTS],
+    filter_state: AtomicI32,
     alive: Arc<AtomicBool>,
-    rt_promoted: AtomicBool,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
-unsafe extern "C" fn on_context_state(ctx: *mut c_void, userdata: *mut c_void) {
-    // SAFETY: `userdata` points to live `NotifyCtx` until mainloop stops.
-    let notify = unsafe { &*userdata.cast::<NotifyCtx>() };
-    let state = unsafe { (notify.api.ctx_get_state)(ctx) };
-    if state == PA_CONTEXT_READY && !notify.rt_promoted.swap(true, Ordering::Relaxed) {
-        super::linux_rt::promote_audio_thread();
-    } else if matches!(state, PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED) {
-        notify.alive.store(false, Ordering::Relaxed);
-    }
-    unsafe { (notify.api.ml_signal)(notify.mainloop, 0) };
-}
-
-unsafe extern "C" fn on_stream_state(stream: *mut c_void, userdata: *mut c_void) {
-    // SAFETY: `userdata` points to live `NotifyCtx` until mainloop stops.
-    let notify = unsafe { &*userdata.cast::<NotifyCtx>() };
-    let state = unsafe { (notify.api.stream_get_state)(stream) };
-    if matches!(state, PA_STREAM_FAILED | PA_STREAM_TERMINATED) {
-        notify.alive.store(false, Ordering::Relaxed);
-    }
-    unsafe { (notify.api.ml_signal)(notify.mainloop, 0) };
-}
-
-unsafe extern "C" fn on_input_read(stream: *mut c_void, _nbytes: usize, userdata: *mut c_void) {
-    // SAFETY: `userdata` is exclusively accessed by PulseAudio's single mainloop thread.
-    let ctx = unsafe { &mut *userdata.cast::<InputCtx>() };
-    loop {
-        let mut data: *const c_void = std::ptr::null();
-        let mut len: usize = 0;
-        // SAFETY: `stream` is ready on the mainloop thread.
-        if unsafe { (ctx.api.stream_peek)(stream, &mut data, &mut len) } < 0 || len == 0 {
-            break;
-        }
-        if !data.is_null() {
-            let count = len / size_of::<f32>();
-            // SAFETY: `pa_stream_peek` guarantees `len` readable bytes at `data`.
-            let samples = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), count) };
-            for &sample in samples {
-                let _ = ctx.producer.push(sample);
-            }
-        }
-        // SAFETY: pairs with a successful `pa_stream_peek`.
-        unsafe { (ctx.api.stream_drop)(stream) };
-    }
-}
-
-unsafe extern "C" fn on_master_write(stream: *mut c_void, nbytes: usize, userdata: *mut c_void) {
-    // SAFETY: `userdata` is exclusively accessed by PulseAudio's single mainloop thread.
-    let ctx = unsafe { &mut *userdata.cast::<OutputCtx>() };
-    let total_frames = nbytes / (2 * size_of::<f32>());
-    let mut remaining = total_frames;
-
-    // Keep queued input latency bounded if a source ran ahead of the clock.
-    for (i, consumer) in ctx.consumers.iter_mut().enumerate() {
-        let ch = ctx.input_channels[i];
-        let drop_frames =
-            backlog_drop_frames(consumer.slots(), total_frames, ch, ctx.buffer_frames);
-        for _ in 0..drop_frames * ch {
-            let _ = consumer.pop();
-        }
-    }
-
-    while remaining > 0 {
-        let chunk = remaining.min(ctx.buffer_frames);
-
-        ctx.master_buf.clear();
-
-        for _ in 0..chunk {
-            for (s_idx, consumer) in ctx.consumers.iter_mut().enumerate() {
-                let ch = ctx.input_channels[s_idx];
-                if ch == 1 {
-                    let sample = consumer.pop().unwrap_or(0.0);
-                    ctx.scratch_in[s_idx] = [sample, sample];
-                } else {
-                    let left = consumer.pop().unwrap_or(0.0);
-                    let right = consumer.pop().unwrap_or(0.0);
-                    ctx.scratch_in[s_idx] = [left, right];
-                }
-            }
-            let inputs = [
-                ctx.scratch_in[0][0], // Input 1 (mono)
-                ctx.scratch_in[1][0], // Main 1/2 L
-                ctx.scratch_in[1][1], // Main 1/2 R
-                ctx.scratch_in[2][0], // Virtual 3/4 L
-                ctx.scratch_in[2][1], // Virtual 3/4 R
-                ctx.scratch_in[3][0], // Virtual 5/6 L
-                ctx.scratch_in[3][1], // Virtual 5/6 R
-                ctx.scratch_in[4][0], // Virtual 7/8 L
-                ctx.scratch_in[4][1], // Virtual 7/8 R
-            ];
-            let mut outputs = [0.0f32; OUT_CHANNELS];
-            ctx.matrix.mix_frame(&inputs, &mut outputs);
-            ctx.master_buf.extend_from_slice(&[outputs[0], outputs[1]]);
-            let push_stereo = |p: &mut Producer<f32>, l: f32, r: f32| {
-                if p.slots() >= 2 {
-                    let _ = p.push(l);
-                    let _ = p.push(r);
-                }
+unsafe extern "C" fn on_mixer_state_changed(
+    data: *mut c_void,
+    _old: c_int,
+    new_state: c_int,
+    error: *const c_char,
+) {
+    // SAFETY: `data` stays alive until after `pw_filter_destroy` completes.
+    let state = unsafe { &*data.cast::<PipeWireMixerState>() };
+    state.filter_state.store(new_state, Ordering::Release);
+    if new_state == PW_FILTER_STATE_ERROR {
+        if let Ok(mut slot) = state.last_error.try_lock() {
+            let msg = if error.is_null() {
+                "PipeWire mixer filter error".to_owned()
+            } else {
+                unsafe { CStr::from_ptr(error) }
+                    .to_string_lossy()
+                    .into_owned()
             };
-            push_stereo(&mut ctx.bus_producers[0], outputs[2], outputs[3]);
-            push_stereo(&mut ctx.bus_producers[1], outputs[4], outputs[5]);
-            push_stereo(&mut ctx.bus_producers[2], outputs[0], outputs[1]);
+            *slot = Some(msg);
         }
-
-        let bytes = chunk * 2 * size_of::<f32>();
-        // SAFETY: `master_buf` has `bytes` valid bytes, copied immediately by libpulse (free_cb = None).
-        if unsafe {
-            (ctx.api.stream_write)(
-                stream,
-                ctx.master_buf.as_ptr().cast(),
-                bytes,
-                None,
-                0,
-                PA_SEEK_RELATIVE,
-            )
-        } < 0
-        {
-            break;
-        }
-        remaining -= chunk;
+        state.alive.store(false, Ordering::Release);
     }
+    unsafe { (state.api.thread_loop_signal)(state.thread_loop, false) };
 }
 
-unsafe extern "C" fn on_bus_write(stream: *mut c_void, nbytes: usize, userdata: *mut c_void) {
-    // SAFETY: `userdata` is exclusively accessed by PulseAudio's single mainloop thread.
-    let ctx = unsafe { &mut *userdata.cast::<BusOutCtx>() };
-    let total_frames = nbytes / (2 * size_of::<f32>());
-    let mut remaining = total_frames;
-
-    // Keep queued bus latency bounded if a virtual bus lags behind master.
-    let drop_frames = backlog_drop_frames(ctx.consumer.slots(), total_frames, 2, ctx.buffer_frames);
-    for _ in 0..drop_frames * 2 {
-        let _ = ctx.consumer.pop();
+unsafe extern "C" fn on_mixer_process(data: *mut c_void, position: *mut SpaIoPosition) {
+    if position.is_null() {
+        return;
     }
-
-    while remaining > 0 {
-        let chunk = remaining.min(ctx.buffer_frames);
-        ctx.scratch.clear();
-        for _ in 0..chunk {
-            let left = ctx.consumer.pop().unwrap_or(0.0);
-            let right = ctx.consumer.pop().unwrap_or(0.0);
-            ctx.scratch.extend_from_slice(&[left, right]);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `data` stays alive until after `pw_filter_destroy` returns, and
+        // `position` is valid for this RT cycle. Zero allocations, zero blocking locks.
+        let state = unsafe { &*data.cast::<PipeWireMixerState>() };
+        let frames = unsafe { (*position).clock.duration as usize };
+        if frames == 0 {
+            return;
         }
-        let bytes = chunk * 2 * size_of::<f32>();
-        // SAFETY: `scratch` has `bytes` valid bytes, copied immediately by libpulse (free_cb = None).
-        if unsafe {
-            (ctx.api.stream_write)(
-                stream,
-                ctx.scratch.as_ptr().cast(),
-                bytes,
-                None,
-                0,
-                PA_SEEK_RELATIVE,
-            )
-        } < 0
-        {
-            break;
+        let mut in_ptrs = [std::ptr::null::<f32>(); IN_CHANNELS];
+        for (dst, &port) in in_ptrs.iter_mut().zip(&state.in_ports) {
+            if !port.is_null() {
+                *dst = unsafe { (state.api.filter_get_dsp_buffer)(port, frames as u32) }.cast();
+            }
         }
-        remaining -= chunk;
-    }
+        let mut out_ptrs = [std::ptr::null_mut::<f32>(); MIXER_PW_OUT_PORTS];
+        for (dst, &port) in out_ptrs.iter_mut().zip(&state.out_ports) {
+            if !port.is_null() {
+                *dst = unsafe { (state.api.filter_get_dsp_buffer)(port, frames as u32) }.cast();
+            }
+        }
+        for i in 0..frames {
+            let mut inputs = [0.0f32; IN_CHANNELS];
+            for (dst, &ptr) in inputs.iter_mut().zip(&in_ptrs) {
+                if !ptr.is_null() {
+                    // SAFETY: PipeWire guarantees `frames` readable floats per non-null DSP buffer.
+                    *dst = unsafe { *ptr.add(i) };
+                }
+            }
+            let mut outputs = [0.0f32; OUT_CHANNELS];
+            state.matrix.mix_frame(&inputs, &mut outputs);
+            let mapped = [
+                outputs[0], // master FL
+                outputs[1], // master FR
+                outputs[2], // mix34 FL
+                outputs[3], // mix34 FR
+                outputs[4], // mix56 FL
+                outputs[5], // mix56 FR
+                outputs[0], // loopback78 FL (mirror of Monitor & Phones)
+                outputs[1], // loopback78 FR
+            ];
+            for (&ptr, value) in out_ptrs.iter().zip(mapped) {
+                if !ptr.is_null() {
+                    // SAFETY: PipeWire guarantees `frames` writable floats per non-null DSP buffer.
+                    unsafe { *ptr.add(i) = value };
+                }
+            }
+        }
+    }));
 }
 
-struct PulseEngine {
-    api: &'static PulseAsyncApi,
-    mainloop: *mut c_void,
-    context: *mut c_void,
-    rec_streams: Vec<*mut c_void>,
-    bus_streams: [*mut c_void; OUTPUT_BUSES],
-    master_stream: *mut c_void,
-    alive: Arc<AtomicBool>,
-    _notify: Box<NotifyCtx>,
-    #[allow(clippy::vec_box)]
-    // Each InputCtx's address is handed to libpulse as callback userdata.
-    _inputs: Vec<Box<InputCtx>>,
-    #[allow(clippy::vec_box)]
-    // Each BusOutCtx's address is handed to libpulse as callback userdata and dropped only after Drop stops the mainloop.
-    _buses: Vec<Box<BusOutCtx>>,
-    _output: Box<OutputCtx>,
+static MIXER_FILTER_EVENTS: PwFilterEvents = PwFilterEvents {
+    version: pipewire::PW_VERSION_FILTER_EVENTS,
+    destroy: None,
+    state_changed: Some(on_mixer_state_changed),
+    io_changed: None,
+    param_changed: None,
+    add_buffer: None,
+    remove_buffer: None,
+    process: Some(on_mixer_process),
+    drained: None,
+    command: None,
+};
+
+struct MixerFilter {
+    filter: *mut c_void,
+    links: Vec<PwLink>,
+    _hook: Box<SpaHook>,
+    _state: Box<PipeWireMixerState>,
 }
 
-// SAFETY: `PulseEngine` is only constructed on discovery and dropped cleanly
-// (stopping PulseAudio's threaded mainloop before freeing owned contexts).
-unsafe impl Send for PulseEngine {}
+// SAFETY: created and destroyed only under the PipeWire thread loop lock.
+unsafe impl Send for MixerFilter {}
 
-impl PulseEngine {
-    fn start(
-        hw_sink: &str,
-        hw_source: &str,
-        hw_channels: usize,
+impl MixerFilter {
+    /// Creates, connects, and links the mixer filter on an existing PipeWire core.
+    ///
+    /// # Safety
+    /// Caller must NOT hold `thread_loop`'s lock on entry (this function unlocks
+    /// while polling `pw-dump`), and `core` must outlive this filter.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn start(
+        api: &'static PipeWireApi,
+        thread_loop: *mut c_void,
+        core: *mut c_void,
+        endpoints: &MixerEndpoints<'_>,
         rate: u32,
         buffer_frames: usize,
         matrix: Arc<MixerMatrix>,
+        alive: Arc<AtomicBool>,
+        last_error: Arc<Mutex<Option<String>>>,
     ) -> std::result::Result<Self, String> {
-        let api = PulseAsyncApi::get()?;
-        // SAFETY: mainloop owns the background thread; locked around setup/teardown.
+        let mon_names = endpoints
+            .virtual_sinks
+            .map(|name| format!("{name}.monitor"));
+        let requirements = [
+            (endpoints.hw_source, PortKind::Source, 1),
+            (endpoints.hw_sink, PortKind::Sink, 1),
+            (mon_names[0].as_str(), PortKind::Source, 2),
+            (mon_names[1].as_str(), PortKind::Source, 2),
+            (mon_names[2].as_str(), PortKind::Source, 2),
+            (mon_names[3].as_str(), PortKind::Source, 2),
+            (endpoints.virtual_sources[0], PortKind::Sink, 2),
+            (endpoints.virtual_sources[1], PortKind::Sink, 2),
+            (endpoints.virtual_sources[2], PortKind::Sink, 2),
+        ];
+        let graph = pipewire::wait_for_nodes(&requirements, Duration::from_millis(1_500))?;
+
+        let (hw_src_node, hw_src_ports) =
+            pipewire::resolve_source_ports(&graph, endpoints.hw_source)
+                .ok_or_else(|| format!("source '{}' not found", endpoints.hw_source))?;
+        let (hw_dst_node, hw_dst_ports) =
+            pipewire::resolve_sink_ports(&graph, endpoints.hw_sink)
+                .ok_or_else(|| format!("sink '{}' not found", endpoints.hw_sink))?;
+        let mut mon_resolved = Vec::with_capacity(4);
+        for mon in &mon_names {
+            let (nid, ports) = pipewire::resolve_source_ports(&graph, mon)
+                .ok_or_else(|| format!("monitor '{mon}' not found"))?;
+            mon_resolved.push((nid, ports[0].link_target(), ports[1].link_target()));
+        }
+        let mut src_resolved = Vec::with_capacity(3);
+        for virt_src in &endpoints.virtual_sources {
+            let (nid, ports) = pipewire::resolve_sink_ports(&graph, virt_src)
+                .ok_or_else(|| format!("virtual source '{virt_src}' not found"))?;
+            src_resolved.push((nid, ports[0].link_target(), ports[1].link_target()));
+        }
+
+        let latency = format!("{buffer_frames}/{rate}");
+        let filter_props = api.make_props(&[
+            ("media.type", "Audio"),
+            ("media.category", "Filter"),
+            ("media.role", "DSP"),
+            ("application.name", "VibeFuse Mixer"),
+            ("node.name", "vibefuse_mixer"),
+            ("node.description", "VibeFuse Mixer"),
+            ("node.latency", &latency),
+            ("node.autoconnect", "false"),
+        ])?;
+
         unsafe {
-            let mainloop = (api.ml_new)();
-            if mainloop.is_null() {
-                return Err("pa_threaded_mainloop_new failed".into());
+            (api.thread_loop_lock)(thread_loop);
+            // `pw_filter_new` takes ownership of `filter_props`.
+            let filter = (api.filter_new)(core, c"VibeFuse Mixer".as_ptr(), filter_props);
+            if filter.is_null() {
+                (api.thread_loop_unlock)(thread_loop);
+                return Err("pw_filter_new failed".to_owned());
             }
-            let alive = Arc::new(AtomicBool::new(true));
-            let notify = Box::new(NotifyCtx {
+            let hook = Box::new(SpaHook::zeroed());
+            let state = Box::new(PipeWireMixerState {
                 api,
-                mainloop,
-                alive: Arc::clone(&alive),
-                rt_promoted: AtomicBool::new(false),
-            });
-            let notify_ptr = (&raw const *notify).cast_mut().cast::<c_void>();
-            let ml_api = (api.ml_get_api)(mainloop);
-            let app_name = c"VibeFuse Mixer";
-            let context = (api.ctx_new)(ml_api, app_name.as_ptr());
-            if context.is_null() {
-                (api.ml_free)(mainloop);
-                return Err("pa_context_new failed".into());
-            }
-            (api.ctx_set_state_cb)(context, Some(on_context_state), notify_ptr);
-
-            if (api.ml_start)(mainloop) < 0 {
-                (api.ctx_unref)(context);
-                (api.ml_free)(mainloop);
-                return Err("pa_threaded_mainloop_start failed".into());
-            }
-
-            (api.ml_lock)(mainloop);
-            if (api.ctx_connect)(
-                context,
-                std::ptr::null(),
-                PA_CONTEXT_NOFLAGS,
-                std::ptr::null(),
-            ) < 0
-            {
-                (api.ml_unlock)(mainloop);
-                (api.ml_stop)(mainloop);
-                (api.ctx_unref)(context);
-                (api.ml_free)(mainloop);
-                return Err("pa_context_connect failed".into());
-            }
-            loop {
-                let state = (api.ctx_get_state)(context);
-                if state == PA_CONTEXT_READY {
-                    break;
-                }
-                if state == PA_CONTEXT_FAILED || state == PA_CONTEXT_TERMINATED {
-                    (api.ctx_disconnect)(context);
-                    (api.ctx_unref)(context);
-                    (api.ml_unlock)(mainloop);
-                    (api.ml_stop)(mainloop);
-                    (api.ml_free)(mainloop);
-                    return Err("PulseAudio context failed to connect".into());
-                }
-                (api.ml_wait)(mainloop);
-            }
-
-            let mut inputs = Vec::with_capacity(INPUT_STREAMS);
-            let mut consumers = Vec::with_capacity(INPUT_STREAMS);
-            let input_channels = [hw_channels, 2, 2, 2, 2];
-            let input_specs = [
-                (hw_source.to_owned(), hw_channels),
-                ("vibefuse_main.monitor".to_owned(), 2),
-                ("vibefuse_virt34.monitor".to_owned(), 2),
-                ("vibefuse_virt56.monitor".to_owned(), 2),
-                ("vibefuse_virt78.monitor".to_owned(), 2),
-            ];
-            for (_, ch) in &input_specs {
-                let (producer, consumer) = RingBuffer::<f32>::new(MAX_RING_FRAMES * *ch);
-                inputs.push(Box::new(InputCtx { api, producer }));
-                consumers.push(consumer);
-            }
-            let consumers: [Consumer<f32>; INPUT_STREAMS] =
-                consumers.try_into().expect("5 input consumers");
-
-            let mut bus_producers = Vec::with_capacity(OUTPUT_BUSES);
-            let mut buses = Vec::with_capacity(OUTPUT_BUSES);
-            for _ in 0..OUTPUT_BUSES {
-                let (producer, consumer) = RingBuffer::<f32>::new(MAX_RING_FRAMES * 2);
-                bus_producers.push(producer);
-                buses.push(Box::new(BusOutCtx {
-                    api,
-                    consumer,
-                    scratch: Vec::with_capacity(buffer_frames * 2),
-                    buffer_frames,
-                }));
-            }
-            let bus_producers: [Producer<f32>; OUTPUT_BUSES] =
-                bus_producers.try_into().expect("3 bus producers");
-
-            let output = Box::new(OutputCtx {
-                api,
+                thread_loop,
                 matrix,
-                consumers,
-                input_channels,
-                bus_producers,
-                scratch_in: [[0.0; 2]; INPUT_STREAMS],
-                master_buf: Vec::with_capacity(buffer_frames * 2),
-                buffer_frames,
+                in_ports: [std::ptr::null_mut(); IN_CHANNELS],
+                out_ports: [std::ptr::null_mut(); MIXER_PW_OUT_PORTS],
+                filter_state: AtomicI32::new(0),
+                alive: Arc::clone(&alive),
+                last_error: Arc::clone(&last_error),
             });
-
-            let mut rec_streams = Vec::with_capacity(INPUT_STREAMS);
-            let mut engine = Self {
-                api,
-                mainloop,
-                context,
-                rec_streams: Vec::new(),
-                bus_streams: [std::ptr::null_mut(); OUTPUT_BUSES],
-                master_stream: std::ptr::null_mut(),
-                alive,
-                _notify: notify,
-                _inputs: inputs,
-                _buses: buses,
-                _output: output,
+            let mut mf = Self {
+                filter,
+                links: Vec::new(),
+                _hook: hook,
+                _state: state,
             };
-            let output_ptr = (&raw mut *engine._output).cast::<c_void>();
+            let state_ptr = (&raw mut *mf._state).cast::<c_void>();
+            (api.filter_add_listener)(filter, &mut *mf._hook, &MIXER_FILTER_EVENTS, state_ptr);
 
-            // Connect the 3 virtual capture bus playback streams with their own ring-buffered write callbacks.
-            for (bus_idx, &bus_name) in INTERNAL_BUS_SINKS.iter().enumerate() {
-                let bus_ptr = (&raw mut *engine._buses[bus_idx]).cast::<c_void>();
-                let stream = connect_playback(
-                    api,
-                    mainloop,
-                    context,
-                    notify_ptr,
-                    bus_name,
-                    &format!("VibeFuse Bus {}", bus_idx + 1),
-                    rate,
-                    buffer_frames,
-                    Some(on_bus_write),
-                    bus_ptr,
+            let add_port = |direction: c_int, port_name: &str, channel: &str| {
+                let props = api.make_props(&[
+                    ("format.dsp", "32 bit float mono audio"),
+                    ("port.name", port_name),
+                    ("audio.channel", channel),
+                ])?;
+                // `pw_filter_add_port` takes ownership of `props`.
+                let port = (api.filter_add_port)(
+                    filter,
+                    direction,
+                    PW_FILTER_PORT_FLAG_MAP_BUFFERS,
+                    size_of::<usize>(),
+                    props,
+                    std::ptr::null(),
+                    0,
                 );
-                match stream {
-                    Ok(s) => {
-                        engine.bus_streams[bus_idx] = s;
-                    }
+                if port.is_null() {
+                    return Err(format!("pw_filter_add_port failed for {port_name}"));
+                }
+                Ok(port)
+            };
+
+            const IN_PORT_SPECS: [(&str, &str); IN_CHANNELS] = [
+                ("in_mic", "MONO"),
+                ("in_main_FL", "FL"),
+                ("in_main_FR", "FR"),
+                ("in_virt34_FL", "FL"),
+                ("in_virt34_FR", "FR"),
+                ("in_virt56_FL", "FL"),
+                ("in_virt56_FR", "FR"),
+                ("in_virt78_FL", "FL"),
+                ("in_virt78_FR", "FR"),
+            ];
+            for (i, (name, ch)) in IN_PORT_SPECS.into_iter().enumerate() {
+                match add_port(SPA_DIRECTION_INPUT, name, ch) {
+                    Ok(port) => mf._state.in_ports[i] = port,
                     Err(err) => {
-                        (api.ml_unlock)(mainloop);
-                        drop(engine);
+                        mf.destroy(api);
+                        (api.thread_loop_unlock)(thread_loop);
                         return Err(err);
                     }
                 }
             }
 
-            // Connect the 5 record streams.
-            for (i, (dev, ch)) in input_specs.iter().enumerate() {
-                let input_ptr = (&raw mut *engine._inputs[i]).cast::<c_void>();
-                match connect_record(
+            const OUT_PORT_SPECS: [(&str, &str); MIXER_PW_OUT_PORTS] = [
+                ("out_master_FL", "FL"),
+                ("out_master_FR", "FR"),
+                ("out_mix34_FL", "FL"),
+                ("out_mix34_FR", "FR"),
+                ("out_mix56_FL", "FL"),
+                ("out_mix56_FR", "FR"),
+                ("out_loop78_FL", "FL"),
+                ("out_loop78_FR", "FR"),
+            ];
+            for (i, (name, ch)) in OUT_PORT_SPECS.into_iter().enumerate() {
+                match add_port(SPA_DIRECTION_OUTPUT, name, ch) {
+                    Ok(port) => mf._state.out_ports[i] = port,
+                    Err(err) => {
+                        mf.destroy(api);
+                        (api.thread_loop_unlock)(thread_loop);
+                        return Err(err);
+                    }
+                }
+            }
+
+            if (api.filter_connect)(filter, PW_FILTER_FLAG_RT_PROCESS, std::ptr::null(), 0) < 0 {
+                mf.destroy(api);
+                (api.thread_loop_unlock)(thread_loop);
+                return Err("pw_filter_connect failed".to_owned());
+            }
+
+            let deadline = Instant::now() + MIXER_PW_CONNECT_TIMEOUT;
+            let my_node_id = loop {
+                if !alive.load(Ordering::Acquire) {
+                    let msg = last_error
+                        .try_lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .unwrap_or_else(|| "PipeWire mixer filter failed".to_owned());
+                    mf.destroy(api);
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(msg);
+                }
+                let nid = (api.filter_get_node_id)(filter);
+                if mf._state.filter_state.load(Ordering::Acquire) >= PW_FILTER_STATE_PAUSED
+                    && nid != PW_ID_ANY
+                {
+                    break nid;
+                }
+                if Instant::now() >= deadline {
+                    mf.destroy(api);
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err("timed out waiting for PipeWire mixer filter".to_owned());
+                }
+                (api.thread_loop_timed_wait)(thread_loop, 1);
+            };
+
+            let my_node = my_node_id.to_string();
+            let hw_src_node_s = hw_src_node.to_string();
+            let hw_dst_node_s = hw_dst_node.to_string();
+            let hw_src_port = hw_src_ports[0].link_target();
+            let hw_dst_l = hw_dst_ports[0].link_target();
+            let hw_dst_r = hw_dst_ports.get(1).map(pipewire::PwPort::link_target);
+            let mon_node_s: Vec<String> =
+                mon_resolved.iter().map(|(n, _, _)| n.to_string()).collect();
+            let src_node_s: Vec<String> =
+                src_resolved.iter().map(|(n, _, _)| n.to_string()).collect();
+
+            let mut desired: Vec<(&str, &str, &str, &str)> = Vec::with_capacity(17);
+            desired.push((
+                hw_src_node_s.as_str(),
+                hw_src_port.as_str(),
+                my_node.as_str(),
+                "in_mic",
+            ));
+            let in_pairs = [
+                ("in_main_FL", "in_main_FR"),
+                ("in_virt34_FL", "in_virt34_FR"),
+                ("in_virt56_FL", "in_virt56_FR"),
+                ("in_virt78_FL", "in_virt78_FR"),
+            ];
+            for (i, (fl_in, fr_in)) in in_pairs.into_iter().enumerate() {
+                desired.push((
+                    mon_node_s[i].as_str(),
+                    mon_resolved[i].1.as_str(),
+                    my_node.as_str(),
+                    fl_in,
+                ));
+                desired.push((
+                    mon_node_s[i].as_str(),
+                    mon_resolved[i].2.as_str(),
+                    my_node.as_str(),
+                    fr_in,
+                ));
+            }
+            desired.push((
+                my_node.as_str(),
+                "out_master_FL",
+                hw_dst_node_s.as_str(),
+                hw_dst_l.as_str(),
+            ));
+            if let Some(ref right) = hw_dst_r {
+                desired.push((
+                    my_node.as_str(),
+                    "out_master_FR",
+                    hw_dst_node_s.as_str(),
+                    right.as_str(),
+                ));
+            }
+            let out_pairs = [
+                ("out_mix34_FL", "out_mix34_FR"),
+                ("out_mix56_FL", "out_mix56_FR"),
+                ("out_loop78_FL", "out_loop78_FR"),
+            ];
+            for (i, (fl_out, fr_out)) in out_pairs.into_iter().enumerate() {
+                desired.push((
+                    my_node.as_str(),
+                    fl_out,
+                    src_node_s[i].as_str(),
+                    src_resolved[i].1.as_str(),
+                ));
+                desired.push((
+                    my_node.as_str(),
+                    fr_out,
+                    src_node_s[i].as_str(),
+                    src_resolved[i].2.as_str(),
+                ));
+            }
+
+            let bound_count = Arc::new(AtomicUsize::new(0));
+            let expected_links = desired.len();
+            for (on, op, in_n, ip) in desired {
+                match PwLink::create(
                     api,
-                    mainloop,
-                    context,
-                    notify_ptr,
-                    dev,
-                    &format!("VibeFuse Input {}", i + 1),
-                    rate,
-                    buffer_frames,
-                    *ch,
-                    input_ptr,
+                    thread_loop,
+                    core,
+                    on,
+                    op,
+                    in_n,
+                    ip,
+                    Arc::clone(&alive),
+                    Arc::clone(&bound_count),
+                    Arc::clone(&last_error),
+                    None,
                 ) {
-                    Ok(s) => rec_streams.push(s),
+                    Ok(link) => mf.links.push(link),
                     Err(err) => {
-                        engine.rec_streams = rec_streams;
-                        (api.ml_unlock)(mainloop);
-                        drop(engine);
+                        mf.destroy(api);
+                        (api.thread_loop_unlock)(thread_loop);
                         return Err(err);
                     }
                 }
             }
-            engine.rec_streams = rec_streams;
 
-            // Connect the master playback stream on MiniFuse 1 Line1.
-            match connect_playback(
-                api,
-                mainloop,
-                context,
-                notify_ptr,
-                hw_sink,
-                "VibeFuse Monitor & Phones",
-                rate,
-                buffer_frames,
-                Some(on_master_write),
-                output_ptr,
-            ) {
-                Ok(s) => engine.master_stream = s,
-                Err(err) => {
-                    (api.ml_unlock)(mainloop);
-                    drop(engine);
-                    return Err(err);
+            while bound_count.load(Ordering::Acquire) < expected_links
+                || mf._state.filter_state.load(Ordering::Acquire) < PW_FILTER_STATE_PAUSED
+            {
+                if !alive.load(Ordering::Acquire) {
+                    let msg = last_error
+                        .try_lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .unwrap_or_else(|| "PipeWire mixer link failed".to_owned());
+                    mf.destroy(api);
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(msg);
                 }
-            }
-
-            (api.ml_unlock)(mainloop);
-            Ok(engine)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn connect_record(
-    api: &'static PulseAsyncApi,
-    mainloop: *mut c_void,
-    context: *mut c_void,
-    notify_ptr: *mut c_void,
-    device: &str,
-    name: &str,
-    rate: u32,
-    buffer_frames: usize,
-    channels: usize,
-    input_ptr: *mut c_void,
-) -> std::result::Result<*mut c_void, String> {
-    let spec = PaSampleSpec {
-        format: PA_SAMPLE_FLOAT32NE,
-        rate,
-        channels: channels as u8,
-    };
-    let frag = (buffer_frames * channels * size_of::<f32>()) as u32;
-    let attr = PaBufferAttr {
-        maxlength: u32::MAX,
-        tlength: u32::MAX,
-        prebuf: u32::MAX,
-        minreq: u32::MAX,
-        fragsize: frag,
-    };
-    let name_c = CString::new(name).unwrap_or_default();
-    let dev_c = CString::new(device).unwrap_or_default();
-    // SAFETY: called with `mainloop` locked.
-    unsafe {
-        let stream = (api.stream_new)(context, name_c.as_ptr(), &spec, std::ptr::null());
-        if stream.is_null() {
-            return Err(format!("failed to create record stream for {device}"));
-        }
-        (api.stream_set_state_cb)(stream, Some(on_stream_state), notify_ptr);
-        (api.stream_set_read_cb)(stream, Some(on_input_read), input_ptr);
-        let flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE;
-        if (api.stream_connect_record)(stream, dev_c.as_ptr(), &attr, flags) < 0 {
-            (api.stream_unref)(stream);
-            return Err(format!("failed to connect record stream to {device}"));
-        }
-        wait_stream_ready(api, mainloop, stream, device)?;
-        Ok(stream)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn connect_playback(
-    api: &'static PulseAsyncApi,
-    mainloop: *mut c_void,
-    context: *mut c_void,
-    notify_ptr: *mut c_void,
-    device: &str,
-    name: &str,
-    rate: u32,
-    buffer_frames: usize,
-    write_cb: Option<PaStreamRequestCb>,
-    write_ptr: *mut c_void,
-) -> std::result::Result<*mut c_void, String> {
-    let spec = PaSampleSpec {
-        format: PA_SAMPLE_FLOAT32NE,
-        rate,
-        channels: 2,
-    };
-    let block = (buffer_frames * 2 * size_of::<f32>()) as u32;
-    let attr = PaBufferAttr {
-        maxlength: u32::MAX,
-        tlength: block * 2,
-        prebuf: 0,
-        minreq: block,
-        fragsize: u32::MAX,
-    };
-    let name_c = CString::new(name).unwrap_or_default();
-    let dev_c = CString::new(device).unwrap_or_default();
-    // SAFETY: called with `mainloop` locked.
-    unsafe {
-        let stream = (api.stream_new)(context, name_c.as_ptr(), &spec, std::ptr::null());
-        if stream.is_null() {
-            return Err(format!("failed to create playback stream for {device}"));
-        }
-        (api.stream_set_state_cb)(stream, Some(on_stream_state), notify_ptr);
-        if write_cb.is_some() {
-            (api.stream_set_write_cb)(stream, write_cb, write_ptr);
-        }
-        let flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE;
-        if (api.stream_connect_playback)(
-            stream,
-            dev_c.as_ptr(),
-            &attr,
-            flags,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-        ) < 0
-        {
-            (api.stream_unref)(stream);
-            return Err(format!("failed to connect playback stream to {device}"));
-        }
-        wait_stream_ready(api, mainloop, stream, device)?;
-        Ok(stream)
-    }
-}
-
-unsafe fn wait_stream_ready(
-    api: &'static PulseAsyncApi,
-    mainloop: *mut c_void,
-    stream: *mut c_void,
-    device: &str,
-) -> std::result::Result<(), String> {
-    // SAFETY: called with `mainloop` locked.
-    unsafe {
-        loop {
-            let state = (api.stream_get_state)(stream);
-            if state == PA_STREAM_READY {
-                return Ok(());
-            }
-            if state == PA_STREAM_FAILED || state == PA_STREAM_TERMINATED {
-                (api.stream_unref)(stream);
-                return Err(format!("stream failed for {device}"));
-            }
-            (api.ml_wait)(mainloop);
-        }
-    }
-}
-
-impl Drop for PulseEngine {
-    fn drop(&mut self) {
-        // SAFETY: stops the PulseAudio thread before owned contexts/buffers drop.
-        unsafe {
-            (self.api.ml_lock)(self.mainloop);
-            if !self.master_stream.is_null() {
-                (self.api.stream_disconnect)(self.master_stream);
-                (self.api.stream_unref)(self.master_stream);
-                self.master_stream = std::ptr::null_mut();
-            }
-            for stream in self.rec_streams.drain(..) {
-                if !stream.is_null() {
-                    (self.api.stream_disconnect)(stream);
-                    (self.api.stream_unref)(stream);
+                if Instant::now() >= deadline {
+                    mf.destroy(api);
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err("timed out waiting for PipeWire mixer links".to_owned());
                 }
+                (api.thread_loop_timed_wait)(thread_loop, 1);
             }
-            for bus in &mut self.bus_streams {
-                if !bus.is_null() {
-                    (self.api.stream_disconnect)(*bus);
-                    (self.api.stream_unref)(*bus);
-                    *bus = std::ptr::null_mut();
-                }
-            }
-            if !self.context.is_null() {
-                (self.api.ctx_disconnect)(self.context);
-                (self.api.ctx_unref)(self.context);
-                self.context = std::ptr::null_mut();
-            }
-            (self.api.ml_unlock)(self.mainloop);
-            (self.api.ml_stop)(self.mainloop);
-            (self.api.ml_free)(self.mainloop);
+            (api.thread_loop_unlock)(thread_loop);
+            Ok(mf)
+        }
+    }
+
+    /// Destroys all link proxies and the filter while the thread loop lock is held.
+    ///
+    /// # Safety
+    /// Caller must hold the PipeWire thread loop lock.
+    unsafe fn destroy(&mut self, api: &'static PipeWireApi) {
+        for link in &mut self.links {
+            unsafe { link.destroy(api) };
+        }
+        self.links.clear();
+        if !self.filter.is_null() {
+            unsafe { (api.filter_destroy)(self.filter) };
+            self.filter = std::ptr::null_mut();
         }
     }
 }
 
-fn run_pactl(args: &[&str]) -> std::result::Result<String, String> {
-    let output = Command::new("pactl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("pactl: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("pactl exited with {}", output.status)
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn unload_stale_modules() {
-    let Ok(text) = run_pactl(&["list", "short", "modules"]) else {
-        return;
-    };
-    let mut ids = Vec::new();
-    for line in text.lines() {
-        if line.contains("vibefuse_")
-            && let Some(id) = line.split_whitespace().next()
-        {
-            ids.push(id.to_owned());
-        }
-    }
-    for id in ids.into_iter().rev() {
-        let _ = run_pactl(&["unload-module", &id]);
-    }
-}
-
-fn load_module(args: &[String]) -> std::result::Result<String, String> {
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_pactl(&refs)?;
-    let id = out.trim().to_owned();
-    if id.is_empty() {
-        return Err("pactl returned empty module id".into());
-    }
-    Ok(id)
-}
-
-#[derive(Deserialize)]
-struct PactlEndpoint {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    sample_specification: String,
-    #[serde(default)]
-    properties: HashMap<String, String>,
-}
-
-fn is_minifuse(dev: &PactlEndpoint, serial: &str) -> bool {
-    let vendor = dev
-        .properties
-        .get("device.vendor.id")
-        .map(|v| v.trim_start_matches("0x"));
-    let product = dev
-        .properties
-        .get("device.product.id")
-        .map(|v| v.trim_start_matches("0x"));
-    let id_match = vendor.is_some_and(|v| v.eq_ignore_ascii_case("1c75"))
-        && product.is_some_and(|p| p.eq_ignore_ascii_case("af80"));
-    let name_match = dev.name.to_ascii_lowercase().contains("minifuse")
-        || dev.description.to_ascii_lowercase().contains("minifuse");
-    if !id_match && !name_match {
-        return false;
-    }
-    serial.is_empty() || dev.name.contains(serial) || !dev.name.contains("usb-")
-}
-
-fn find_hardware_endpoints(
-    serial: &str,
-) -> std::result::Result<(String, String, usize, u32), String> {
-    let sinks_json = run_pactl(&["-f", "json", "list", "sinks"])?;
-    let sources_json = run_pactl(&["-f", "json", "list", "sources"])?;
-    let sinks: Vec<PactlEndpoint> =
-        serde_json::from_str(&sinks_json).map_err(|e| format!("pactl sinks json: {e}"))?;
-    let sources: Vec<PactlEndpoint> =
-        serde_json::from_str(&sources_json).map_err(|e| format!("pactl sources json: {e}"))?;
-
-    let sink = sinks
-        .iter()
-        .filter(|s| is_minifuse(s, serial))
-        .max_by_key(|s| {
-            let low = s.name.to_ascii_lowercase();
-            let desc = s.description.to_ascii_lowercase();
-            (
-                low.contains("line1") || desc.contains("direct"),
-                !low.contains("line2") && !desc.contains("loopback"),
-            )
-        })
+fn find_hardware_endpoints(serial: &str) -> std::result::Result<(String, String, u32), String> {
+    let graph = pipewire::query_graph()?;
+    let sink = pipewire::find_minifuse_sink(&graph, serial)
         .ok_or_else(|| "MiniFuse 1 PipeWire output not found".to_owned())?;
-
-    let source = sources
-        .iter()
-        .filter(|s| {
-            !s.name.ends_with(".monitor")
-                && !s
-                    .properties
-                    .get("device.class")
-                    .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
-                && is_minifuse(s, serial)
-        })
-        .max_by_key(|s| {
-            let low = s.name.to_ascii_lowercase();
-            let desc = s.description.to_ascii_lowercase();
-            (
-                low.contains("__mic__") || desc.contains("mic/line/inst"),
-                !low.contains("line2") && !desc.contains("loopback"),
-            )
-        })
+    let source = pipewire::find_minifuse_source(&graph, serial)
         .ok_or_else(|| "MiniFuse 1 PipeWire microphone not found".to_owned())?;
-
-    let rate = source
-        .properties
-        .get("audio.rate")
-        .or_else(|| sink.properties.get("audio.rate"))
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|&r| r > 0)
-        .or_else(|| {
-            sink.sample_specification
-                .split_whitespace()
-                .find_map(|tok| tok.strip_suffix("Hz").and_then(|n| n.parse::<u32>().ok()))
-        })
-        .unwrap_or(DEFAULT_RATE);
-    let channels = source
-        .properties
-        .get("audio.channels")
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&c| c > 0)
-        .or_else(|| {
-            source
-                .sample_specification
-                .split_whitespace()
-                .find_map(|tok| tok.strip_suffix("ch").and_then(|n| n.parse::<usize>().ok()))
-        })
-        .unwrap_or(1)
-        .clamp(1, 2);
-
-    Ok((sink.name.clone(), source.name.clone(), channels, rate))
-}
-
-fn create_virtual_devices() -> std::result::Result<Vec<String>, String> {
-    unload_stale_modules();
-    let mut modules = Vec::new();
-    let cleanup = |loaded: Vec<String>| {
-        for id in loaded.into_iter().rev() {
-            let _ = run_pactl(&["unload-module", &id]);
-        }
-    };
-
-    for (name, desc) in VIRTUAL_SINKS {
-        let desc_prop = format!("sink_properties=\"device.description='{desc}'\"");
-        let args = vec![
-            "load-module".to_owned(),
-            "module-null-sink".to_owned(),
-            format!("sink_name={name}"),
-            "channels=2".to_owned(),
-            "channel_map=front-left,front-right".to_owned(),
-            desc_prop,
-        ];
-        match load_module(&args) {
-            Ok(id) => modules.push(id),
-            Err(err) => {
-                cleanup(modules);
-                return Err(err);
-            }
-        }
-    }
-
-    for (bus, src, desc) in VIRTUAL_SOURCES {
-        let bus_desc = format!("sink_properties=\"device.description='{desc} Bus'\"");
-        let bus_args = vec![
-            "load-module".to_owned(),
-            "module-null-sink".to_owned(),
-            format!("sink_name={bus}"),
-            "channels=2".to_owned(),
-            "channel_map=front-left,front-right".to_owned(),
-            bus_desc,
-        ];
-        match load_module(&bus_args) {
-            Ok(id) => modules.push(id),
-            Err(err) => {
-                cleanup(modules);
-                return Err(err);
-            }
-        }
-        let src_desc = format!("source_properties=\"device.description='{desc}'\"");
-        let src_args = vec![
-            "load-module".to_owned(),
-            "module-remap-source".to_owned(),
-            format!("master={bus}.monitor"),
-            format!("source_name={src}"),
-            "channels=2".to_owned(),
-            "channel_map=front-left,front-right".to_owned(),
-            "remix=no".to_owned(),
-            src_desc,
-        ];
-        match load_module(&src_args) {
-            Ok(id) => modules.push(id),
-            Err(err) => {
-                cleanup(modules);
-                return Err(err);
-            }
-        }
-    }
-
-    Ok(modules)
+    let rate = source.rate.or(sink.rate).unwrap_or(DEFAULT_RATE);
+    Ok((sink.node_name.clone(), source.node_name.clone(), rate))
 }
 
 pub fn hardware_endpoints_ready(serial: &str) -> bool {
@@ -1231,56 +683,194 @@ pub fn hardware_endpoints_ready(serial: &str) -> bool {
 }
 
 pub struct PipeWireMixer {
+    api: &'static PipeWireApi,
+    thread_loop: *mut c_void,
+    context: *mut c_void,
+    core: *mut c_void,
+    loop_started: bool,
+    virtual_nodes: Vec<PwNodeProxy>,
+    filter: Option<MixerFilter>,
+    alive: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
     hw_sink: String,
     hw_source: String,
-    hw_channels: usize,
+    virtual_sink_names: [String; 4],
+    virtual_source_names: [String; 3],
     rate: u32,
     frames: usize,
     matrix: Arc<MixerMatrix>,
-    engine: Option<PulseEngine>,
-    modules: Vec<String>,
 }
 
-impl PulseEngine {
-    fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
-    }
-}
+// SAFETY: created and mutated synchronously; PipeWire teardown happens under
+// the thread loop lock before owned hooks and callback state drop.
+unsafe impl Send for PipeWireMixer {}
 
 impl PipeWireMixer {
     pub fn is_healthy(&self) -> bool {
-        self.engine.as_ref().is_some_and(PulseEngine::is_alive)
+        self.filter.is_some() && self.alive.load(Ordering::Acquire)
     }
 
     pub fn start(serial: &str) -> std::result::Result<Self, String> {
-        let (hw_sink, hw_source, hw_channels, rate) = find_hardware_endpoints(serial)?;
+        let (hw_sink, hw_source, rate) = find_hardware_endpoints(serial)?;
         let frames = target_buffer_frames();
-        let modules = create_virtual_devices()?;
+        let sinks = VIRTUAL_SINKS.map(|(n, d)| (n.to_owned(), d.to_owned()));
+        let sources = VIRTUAL_SOURCES.map(|(n, d)| (n.to_owned(), d.to_owned()));
         let matrix = Arc::new(MixerMatrix::default());
-        match PulseEngine::start(
-            &hw_sink,
-            &hw_source,
-            hw_channels,
-            rate,
-            frames,
-            Arc::clone(&matrix),
-        ) {
-            Ok(engine) => Ok(Self {
-                hw_sink,
-                hw_source,
-                hw_channels,
+        Self::start_with_spec(&hw_sink, &hw_source, &sinks, &sources, rate, frames, matrix)
+    }
+
+    fn start_with_spec(
+        hw_sink: &str,
+        hw_source: &str,
+        virtual_sinks: &[(String, String); 4],
+        virtual_sources: &[(String, String); 3],
+        rate: u32,
+        frames: usize,
+        matrix: Arc<MixerMatrix>,
+    ) -> std::result::Result<Self, String> {
+        let api = PipeWireApi::get()?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let last_error = Arc::new(Mutex::new(None));
+        let virtual_sink_names = std::array::from_fn(|i| virtual_sinks[i].0.clone());
+        let virtual_source_names = std::array::from_fn(|i| virtual_sources[i].0.clone());
+
+        // SAFETY: handles are owned by `mixer` and destroyed in strict order in `Drop`.
+        unsafe {
+            let thread_loop =
+                (api.thread_loop_new)(c"vibefuse-mixer-pw".as_ptr(), std::ptr::null());
+            if thread_loop.is_null() {
+                return Err("pw_thread_loop_new failed".to_owned());
+            }
+            let mut mixer = Self {
+                api,
+                thread_loop,
+                context: std::ptr::null_mut(),
+                core: std::ptr::null_mut(),
+                loop_started: false,
+                virtual_nodes: Vec::with_capacity(virtual_sinks.len() + virtual_sources.len()),
+                filter: None,
+                alive: Arc::clone(&alive),
+                last_error: Arc::clone(&last_error),
+                hw_sink: hw_sink.to_owned(),
+                hw_source: hw_source.to_owned(),
+                virtual_sink_names,
+                virtual_source_names,
+                rate,
+                frames,
+                matrix: Arc::clone(&matrix),
+            };
+
+            let pw_loop = (api.thread_loop_get_loop)(thread_loop);
+            let context = (api.context_new)(pw_loop, std::ptr::null_mut(), 0);
+            if context.is_null() {
+                return Err("pw_context_new failed".to_owned());
+            }
+            mixer.context = context;
+
+            (api.thread_loop_lock)(thread_loop);
+            let core = (api.context_connect)(context, std::ptr::null_mut(), 0);
+            if core.is_null() {
+                (api.thread_loop_unlock)(thread_loop);
+                return Err("pw_context_connect failed".to_owned());
+            }
+            mixer.core = core;
+
+            let bound_count = Arc::new(AtomicUsize::new(0));
+            for (name, desc) in virtual_sinks {
+                match PwNodeProxy::create_adapter(
+                    api,
+                    thread_loop,
+                    core,
+                    &[
+                        ("factory.name", "support.null-audio-sink"),
+                        ("node.name", name.as_str()),
+                        ("node.description", desc.as_str()),
+                        ("media.class", "Audio/Sink"),
+                        ("audio.channels", "2"),
+                        ("audio.position", "FL,FR"),
+                        ("monitor.channel-volumes", "true"),
+                    ],
+                    Arc::clone(&alive),
+                    Arc::clone(&bound_count),
+                    Arc::clone(&last_error),
+                ) {
+                    Ok(node) => mixer.virtual_nodes.push(node),
+                    Err(err) => {
+                        (api.thread_loop_unlock)(thread_loop);
+                        return Err(err);
+                    }
+                }
+            }
+            for (name, desc) in virtual_sources {
+                match PwNodeProxy::create_adapter(
+                    api,
+                    thread_loop,
+                    core,
+                    &[
+                        ("factory.name", "support.null-audio-sink"),
+                        ("node.name", name.as_str()),
+                        ("node.description", desc.as_str()),
+                        ("media.class", "Audio/Source/Virtual"),
+                        ("audio.channels", "2"),
+                        ("audio.position", "FL,FR"),
+                    ],
+                    Arc::clone(&alive),
+                    Arc::clone(&bound_count),
+                    Arc::clone(&last_error),
+                ) {
+                    Ok(node) => mixer.virtual_nodes.push(node),
+                    Err(err) => {
+                        (api.thread_loop_unlock)(thread_loop);
+                        return Err(err);
+                    }
+                }
+            }
+
+            if (api.thread_loop_start)(thread_loop) < 0 {
+                (api.thread_loop_unlock)(thread_loop);
+                return Err("pw_thread_loop_start failed".to_owned());
+            }
+            mixer.loop_started = true;
+
+            let expected_nodes = mixer.virtual_nodes.len();
+            let deadline = Instant::now() + MIXER_PW_CONNECT_TIMEOUT;
+            while bound_count.load(Ordering::Acquire) < expected_nodes {
+                if !alive.load(Ordering::Acquire) {
+                    let msg = last_error
+                        .try_lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .unwrap_or_else(|| "failed to create PipeWire virtual nodes".to_owned());
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err(msg);
+                }
+                if Instant::now() >= deadline {
+                    (api.thread_loop_unlock)(thread_loop);
+                    return Err("timed out waiting for PipeWire virtual nodes".to_owned());
+                }
+                (api.thread_loop_timed_wait)(thread_loop, 1);
+            }
+            (api.thread_loop_unlock)(thread_loop);
+
+            let endpoints = MixerEndpoints {
+                hw_sink: &mixer.hw_sink,
+                hw_source: &mixer.hw_source,
+                virtual_sinks: std::array::from_fn(|i| mixer.virtual_sink_names[i].as_str()),
+                virtual_sources: std::array::from_fn(|i| mixer.virtual_source_names[i].as_str()),
+            };
+            let filter = MixerFilter::start(
+                api,
+                thread_loop,
+                core,
+                &endpoints,
                 rate,
                 frames,
                 matrix,
-                engine: Some(engine),
-                modules,
-            }),
-            Err(err) => {
-                for id in modules.into_iter().rev() {
-                    let _ = run_pactl(&["unload-module", &id]);
-                }
-                Err(err)
-            }
+                alive,
+                last_error,
+            )?;
+            mixer.filter = Some(filter);
+            Ok(mixer)
         }
     }
 
@@ -1289,21 +879,43 @@ impl PipeWireMixer {
         if wanted == self.frames {
             return;
         }
-        self.engine.take();
-        match PulseEngine::start(
-            &self.hw_sink,
-            &self.hw_source,
-            self.hw_channels,
-            self.rate,
-            wanted,
-            Arc::clone(&self.matrix),
-        ) {
-            Ok(engine) => {
-                self.engine = Some(engine);
+        // Replace only the processing filter on the shared core so the virtual
+        // sinks and microphones stay alive for connected applications.
+        if let Some(mut old) = self.filter.take() {
+            // SAFETY: hold thread loop lock around destroying links and filter.
+            unsafe {
+                (self.api.thread_loop_lock)(self.thread_loop);
+                old.destroy(self.api);
+                (self.api.thread_loop_unlock)(self.thread_loop);
+            }
+        }
+        let endpoints = MixerEndpoints {
+            hw_sink: &self.hw_sink,
+            hw_source: &self.hw_source,
+            virtual_sinks: std::array::from_fn(|i| self.virtual_sink_names[i].as_str()),
+            virtual_sources: std::array::from_fn(|i| self.virtual_source_names[i].as_str()),
+        };
+        // SAFETY: thread loop lock is not held and `core` outlives the new filter.
+        match unsafe {
+            MixerFilter::start(
+                self.api,
+                self.thread_loop,
+                self.core,
+                &endpoints,
+                self.rate,
+                wanted,
+                Arc::clone(&self.matrix),
+                Arc::clone(&self.alive),
+                Arc::clone(&self.last_error),
+            )
+        } {
+            Ok(filter) => {
+                self.filter = Some(filter);
                 self.frames = wanted;
             }
-            Err(_) => {
-                self.engine = None;
+            Err(err) => {
+                eprintln!("VibeFuse Mixer buffer change to {wanted} failed: {err}");
+                self.alive.store(false, Ordering::Release);
             }
         }
     }
@@ -1319,9 +931,34 @@ impl PipeWireMixer {
 
 impl Drop for PipeWireMixer {
     fn drop(&mut self) {
-        self.engine.take();
-        for id in self.modules.drain(..).rev() {
-            let _ = run_pactl(&["unload-module", &id]);
+        // SAFETY: strict teardown order stops RT callbacks and destroys all
+        // proxies before dropping boxed hooks/state or stopping the thread loop.
+        unsafe {
+            if !self.thread_loop.is_null() {
+                (self.api.thread_loop_lock)(self.thread_loop);
+                if let Some(mut filter) = self.filter.take() {
+                    filter.destroy(self.api);
+                }
+                for node in &mut self.virtual_nodes {
+                    node.destroy(self.api);
+                }
+                self.virtual_nodes.clear();
+                if !self.core.is_null() {
+                    (self.api.core_disconnect)(self.core);
+                    self.core = std::ptr::null_mut();
+                }
+                if !self.context.is_null() {
+                    (self.api.context_destroy)(self.context);
+                    self.context = std::ptr::null_mut();
+                }
+                (self.api.thread_loop_unlock)(self.thread_loop);
+                if self.loop_started {
+                    (self.api.thread_loop_stop)(self.thread_loop);
+                    self.loop_started = false;
+                }
+                (self.api.thread_loop_destroy)(self.thread_loop);
+                self.thread_loop = std::ptr::null_mut();
+            }
         }
     }
 }
@@ -1368,10 +1005,242 @@ mod tests {
     }
 
     #[test]
-    fn backlog_trim_preserves_full_pipewire_quantum() {
-        assert_eq!(backlog_drop_frames(1024 * 2, 1024, 2, 256), 0);
-        assert_eq!(backlog_drop_frames(4096 * 2, 1024, 2, 256), 3072);
-        assert_eq!(backlog_drop_frames(128 * 2, 64, 2, 64), 0);
-        assert_eq!(backlog_drop_frames(129 * 2, 64, 2, 64), 65);
+    #[ignore = "needs a local PipeWire server"]
+    fn live_pipewire_mixer_routes_audio_to_master_and_buses() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        let pfx = format!("vf_mx_test_{}", std::process::id());
+        let frames =
+            std::env::var("VIBEFUSE_TEST_FRAMES").map_or(128, |value| value.parse().unwrap());
+        let api = PipeWireApi::get().unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let last_error = Arc::new(Mutex::new(None));
+        let bound_count = Arc::new(AtomicUsize::new(0));
+
+        // Create isolated mock hardware sink and source via native PipeWire adapters.
+        let hw_sink_name = format!("{pfx}_hw");
+        let hw_src_name = format!("{pfx}_mic");
+        let (tl, ctx, core, hw_nodes) = unsafe {
+            let tl = (api.thread_loop_new)(c"vf-mx-test-hw".as_ptr(), std::ptr::null());
+            assert!(!tl.is_null());
+            let ctx = (api.context_new)((api.thread_loop_get_loop)(tl), std::ptr::null_mut(), 0);
+            assert!(!ctx.is_null());
+            (api.thread_loop_lock)(tl);
+            let core = (api.context_connect)(ctx, std::ptr::null_mut(), 0);
+            assert!(!core.is_null());
+            let mut hw_nodes = vec![
+                PwNodeProxy::create_adapter(
+                    api,
+                    tl,
+                    core,
+                    &[
+                        ("factory.name", "support.null-audio-sink"),
+                        ("node.name", hw_sink_name.as_str()),
+                        ("node.description", "Test HW Sink"),
+                        ("media.class", "Audio/Sink"),
+                        ("audio.channels", "2"),
+                        ("audio.position", "FL,FR"),
+                    ],
+                    Arc::clone(&alive),
+                    Arc::clone(&bound_count),
+                    Arc::clone(&last_error),
+                )
+                .unwrap(),
+                PwNodeProxy::create_adapter(
+                    api,
+                    tl,
+                    core,
+                    &[
+                        ("factory.name", "support.null-audio-sink"),
+                        ("node.name", hw_src_name.as_str()),
+                        ("node.description", "Test HW Mic"),
+                        ("media.class", "Audio/Source/Virtual"),
+                        ("audio.channels", "2"),
+                        ("audio.position", "FL,FR"),
+                    ],
+                    Arc::clone(&alive),
+                    Arc::clone(&bound_count),
+                    Arc::clone(&last_error),
+                )
+                .unwrap(),
+            ];
+            assert_eq!((api.thread_loop_start)(tl), 0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while bound_count.load(Ordering::Acquire) < 2 {
+                assert!(alive.load(Ordering::Acquire), "mock hw node failed");
+                assert!(Instant::now() < deadline, "mock hw bind timed out");
+                (api.thread_loop_timed_wait)(tl, 1);
+            }
+            (api.thread_loop_unlock)(tl);
+            let _ = &mut hw_nodes;
+            (tl, ctx, core, hw_nodes)
+        };
+
+        let virtual_sinks = [
+            (format!("{pfx}_main"), "Test Main".to_owned()),
+            (format!("{pfx}_virt34"), "Test Virt34".to_owned()),
+            (format!("{pfx}_virt56"), "Test Virt56".to_owned()),
+            (format!("{pfx}_virt78"), "Test Virt78".to_owned()),
+        ];
+        let virtual_sources = [
+            (format!("{pfx}_mix34"), "Test Mix34".to_owned()),
+            (format!("{pfx}_mix56"), "Test Mix56".to_owned()),
+            (format!("{pfx}_loop78"), "Test Loop78".to_owned()),
+        ];
+
+        let matrix = Arc::new(MixerMatrix::default());
+        let mut sls = Sls::default();
+        sls.apply(sls::SlsControl::Mute {
+            mix: 0,
+            source: 2,
+            muted: false,
+        });
+        sls.apply(sls::SlsControl::Mute {
+            mix: 1,
+            source: 2,
+            muted: false,
+        });
+        for prop in sls.all_gains().properties() {
+            matrix.apply_property(&prop).unwrap();
+        }
+
+        let mut mixer = PipeWireMixer::start_with_spec(
+            &hw_sink_name,
+            &hw_src_name,
+            &virtual_sinks,
+            &virtual_sources,
+            48_000,
+            frames,
+            matrix,
+        )
+        .unwrap();
+        assert!(mixer.is_healthy());
+
+        let virt34_name = virtual_sinks[1].0.clone();
+        let mix34_name = virtual_sources[0].0.clone();
+        let hw_sink_target = hw_sink_name.clone();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_feed = Arc::clone(&stop);
+        let feeder = std::thread::spawn(move || {
+            let mut child = Command::new("pw-cat")
+                .args([
+                    "--playback",
+                    "--target",
+                    &virt34_name,
+                    "--rate=48000",
+                    "--channels=2",
+                    "--format=f32",
+                    "--raw",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut chunk = Vec::with_capacity(4800 * 8);
+            for _ in 0..4800 {
+                chunk.extend_from_slice(&0.125f32.to_le_bytes());
+                chunk.extend_from_slice(&0.125f32.to_le_bytes());
+            }
+            while !stop_feed.load(Ordering::Relaxed) {
+                if stdin.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+
+        let spawn_capture = |target: &str, monitor: bool| {
+            let mut args = vec![
+                "--record",
+                "--target",
+                target,
+                "--rate=48000",
+                "--channels=2",
+                "--format=f32",
+                "--raw",
+            ];
+            if monitor {
+                args.push("-P");
+                args.push("{ stream.capture.sink=true }");
+            }
+            args.push("-");
+            let mut child = Command::new("pw-cat")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut audio = Vec::new();
+                let _ = stdout.read_to_end(&mut audio);
+                audio
+            });
+            (child, reader)
+        };
+        let (mut hw_cap, hw_reader) = spawn_capture(&hw_sink_target, true);
+        let (mut m34_cap, m34_reader) = spawn_capture(&mix34_name, false);
+
+        std::thread::sleep(Duration::from_millis(900));
+        // Recreate only the filter with a different buffer size; virtual nodes stay alive.
+        let next_frames = if frames == 128 { 256 } else { 128 };
+        set_buffer_frames(next_frames);
+        mixer.sync_buffer_frames();
+        assert!(mixer.is_healthy(), "mixer unhealthy after buffer change");
+        std::thread::sleep(Duration::from_millis(1_100));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = hw_cap.kill();
+        let _ = m34_cap.kill();
+        let _ = hw_cap.wait();
+        let _ = m34_cap.wait();
+        feeder.join().unwrap();
+        let hw_audio = hw_reader.join().unwrap();
+        let m34_audio = m34_reader.join().unwrap();
+
+        let mix34_node_id = mixer.virtual_nodes[4].node_id();
+        drop(mixer);
+
+        // Verify virtual nodes disappeared cleanly after Drop.
+        std::thread::sleep(Duration::from_millis(100));
+        let graph = pipewire::query_graph().unwrap();
+        assert!(!graph.contains_key(&virtual_sources[0].0));
+        assert!(!graph.contains_key(&virtual_sinks[1].0));
+        assert_ne!(mix34_node_id, PW_ID_ANY);
+
+        unsafe {
+            (api.thread_loop_lock)(tl);
+            for mut node in hw_nodes {
+                node.destroy(api);
+            }
+            (api.core_disconnect)(core);
+            (api.context_destroy)(ctx);
+            (api.thread_loop_unlock)(tl);
+            (api.thread_loop_stop)(tl);
+            (api.thread_loop_destroy)(tl);
+        }
+
+        for (label, bytes) in [("master", &hw_audio), ("mix34", &m34_audio)] {
+            let samples = bytes.as_chunks::<4>().0;
+            assert!(
+                samples.len() >= 48_000,
+                "not enough audio captured on {label}: {}",
+                samples.len()
+            );
+            let audible = samples[samples.len() - 48_000..]
+                .iter()
+                .filter(|s| f32::from_le_bytes(**s).abs() > 0.05)
+                .count();
+            assert!(
+                audible >= 40_800,
+                "only {audible}/48000 audible samples on {label}"
+            );
+        }
     }
 }

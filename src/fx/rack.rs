@@ -1,5 +1,5 @@
 //! The chain on the audio side: the plug-ins in order, run on the
-//! microphone by whatever carries it (the PipeWire/PulseAudio stream on
+//! microphone by whatever carries it (the PipeWire stream on
 //! Linux, the ASIO stream on Windows).
 //!
 //! The window changes the chain under the same lock the audio thread takes

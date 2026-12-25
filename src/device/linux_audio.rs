@@ -6,8 +6,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use serde::Deserialize;
-
 use super::{SampleRate, protocol};
 
 const STANDARD_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
@@ -16,7 +14,7 @@ const STANDARD_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_0
 pub fn sample_rate(serial: &str) -> Option<SampleRate> {
     let (mut current, mut available) = find_alsa_rates(serial);
     if current.is_none() {
-        current = query_pw_metadata_rate().or_else(query_pactl_minifuse_rate);
+        current = query_pw_metadata_rate().or_else(super::pipewire::minifuse_sink_rate);
     }
     if available.is_empty() {
         current?;
@@ -206,68 +204,6 @@ fn metadata_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(val[..end].trim())
 }
 
-fn query_pactl_minifuse_rate() -> Option<u32> {
-    let output = Command::new("pactl")
-        .args(["-f", "json", "list", "sinks"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_pactl_minifuse_rate(&String::from_utf8_lossy(&output.stdout))
-}
-
-#[derive(Deserialize)]
-struct PactlSink {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    sample_specification: String,
-    #[serde(default)]
-    properties: std::collections::HashMap<String, String>,
-}
-
-pub(crate) fn parse_pactl_minifuse_rate(json: &str) -> Option<u32> {
-    let sinks: Vec<PactlSink> = serde_json::from_str(json).ok()?;
-    let sink = sinks
-        .into_iter()
-        .filter(|s| {
-            let vendor = s
-                .properties
-                .get("device.vendor.id")
-                .map(|v| v.trim_start_matches("0x"));
-            let product = s
-                .properties
-                .get("device.product.id")
-                .map(|v| v.trim_start_matches("0x"));
-            let id_match = vendor.is_some_and(|v| v.eq_ignore_ascii_case("1c75"))
-                && product.is_some_and(|p| p.eq_ignore_ascii_case("af80"));
-            let name_match = s.name.to_ascii_lowercase().contains("minifuse")
-                || s.description.to_ascii_lowercase().contains("minifuse");
-            id_match || name_match
-        })
-        .max_by_key(|s| {
-            let low = s.name.to_ascii_lowercase();
-            (low.contains("line1"), !low.contains("line2"))
-        })?;
-    if let Some(rate) = sink
-        .properties
-        .get("audio.rate")
-        .and_then(|r| r.parse::<u32>().ok())
-        .filter(|&r| r > 0)
-    {
-        return Some(rate);
-    }
-    sink.sample_specification
-        .split_whitespace()
-        .find_map(|tok| tok.strip_suffix("Hz").and_then(|n| n.parse::<u32>().ok()))
-        .filter(|&r| r > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,24 +257,5 @@ update: id:0 key:'clock.rate' value:'44100' type:''
 update: id:0 key:'clock.force-rate' value:'0' type:''
 ";
         assert_eq!(parse_pw_metadata_rate(unforced), Some(44_100));
-    }
-
-    #[test]
-    fn parses_pactl_minifuse_rate_json() {
-        let json = r#"[
-            {
-                "name": "auto_null",
-                "description": "Dummy Output",
-                "sample_specification": "float32le 2ch 48000Hz",
-                "properties": { "audio.rate": "48000" }
-            },
-            {
-                "name": "alsa_output.usb-Arturia_MiniFuse_1-00.analog-stereo",
-                "description": "MiniFuse 1 Analog Stereo",
-                "sample_specification": "s32le 2ch 96000Hz",
-                "properties": { "device.vendor.id": "1c75", "device.product.id": "af80" }
-            }
-        ]"#;
-        assert_eq!(parse_pactl_minifuse_rate(json), Some(96_000));
     }
 }

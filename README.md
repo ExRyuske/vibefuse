@@ -38,15 +38,17 @@ click a value to type one, like `-6 dB` or `50%`. VibeFuse looks for plug-ins in
 folders; Folder… adds another one. A chain exports to a file and imports on another computer,
 where a missing plug-in is looked for by name.
 
-The effects add the delay a plug-in reports (a limiter's lookahead, say), and the Linux path
-keeps a small playback reserve to protect against desktop scheduling jitter:
+The effects add the delay a plug-in reports (a limiter's lookahead, say). On Linux they
+run directly inside the PipeWire graph:
 
-- **Linux.** The output is any PipeWire / PulseAudio sink (via `pipewire-pulse` or PulseAudio).
-  The effects default to blocks of 256 samples (5.3 ms at 48 kHz). Change this in
-  Settings → Effects buffer size. Smaller blocks may give lower latency, but with less
-  headroom against dropouts. VibeFuse does not change the system PipeWire quantum
-  or PulseAudio server buffer limits. A stalled or unhealthy stream
-  is reopened automatically. Plug-in windows open via X11 / XWayland when `DISPLAY` is available.
+- **Linux.** The output is any PipeWire sink. VibeFuse connects its effects and virtual
+  mixer directly as native in-graph filters (`libpipewire-0.3.so.0`) with virtual devices
+  that disappear cleanly when VibeFuse exits. The effects default to blocks of 256 samples
+  (5.3 ms at 48 kHz). Change this in Settings → Effects buffer size. Smaller blocks may
+  give lower latency, but with less headroom against dropouts. This sets the buffer for
+  VibeFuse effects and its virtual mixer, not the system PipeWire quantum. A stalled stream
+  is reopened automatically. Plug-in windows open via X11 / XWayland when `DISPLAY` is
+  available.
 - **Windows.** The output is a pair of outputs of Arturia's ASIO driver, at the buffer size
   set in Settings. Out 3/4 come back in the mixer as Virtual 3/4. While the effects are on,
   other programs cannot use ASIO: switch them off to free it.
