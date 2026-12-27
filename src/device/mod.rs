@@ -104,6 +104,14 @@ pub trait Device: Send {
         false
     }
 
+    /// Checks software mixer health or attaches it in-place without
+    /// disconnecting the USB control link. Returns `Some(true)` when a mixer
+    /// just became available, `Some(false)` when it became unavailable, or
+    /// `None` when unchanged.
+    fn poll_mixer(&mut self) -> Option<bool> {
+        None
+    }
+
     /// Runs `f` with exclusive access to the control interface.
     fn session(&mut self, f: &mut dyn FnMut(&dyn Link) -> Result<()>) -> Result<()>;
 

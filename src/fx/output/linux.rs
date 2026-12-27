@@ -751,13 +751,17 @@ impl Running {
         if observed > 0 && observed != self.rate {
             return false;
         }
-        let Ok(sinks) = list_sinks() else {
+        let Ok(graph) = pipewire::query_graph() else {
             return false;
         };
-        if !sinks.iter().any(|s| s.id == self.sink) {
+        if !graph
+            .get(&self.sink)
+            .is_some_and(|n| matches!(n.media_class.as_str(), "Audio/Sink" | "Audio/Duplex"))
+        {
             return false;
         }
-        matches!(find_minifuse_source(), Ok(Some(src)) if src == self.source)
+        pipewire::find_minifuse_source(&graph, "")
+            .is_some_and(|src| src.node_name == self.source.name)
     }
 }
 

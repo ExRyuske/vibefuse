@@ -15,8 +15,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-
 pub const SPA_DIRECTION_INPUT: c_int = 0;
 pub const SPA_DIRECTION_OUTPUT: c_int = 1;
 
@@ -607,12 +605,12 @@ pub struct PwPort {
 }
 
 impl PwPort {
-    /// Name or object id to hand to `link-factory`.
+    /// Object id (or port name fallback) to hand to `link-factory`.
     pub fn link_target(&self) -> String {
-        if !self.name.is_empty() {
-            self.name.clone()
-        } else {
+        if self.object_id != 0 && self.object_id != PW_ID_ANY {
             self.object_id.to_string()
+        } else {
+            self.name.clone()
         }
     }
 }
@@ -665,7 +663,7 @@ fn sort_ports(ports: &mut [PwPort]) {
     ports.sort_by_key(|p| (channel_rank(&p.channel, &p.name), p.port_id, p.object_id));
 }
 
-fn prop_str(props: &HashMap<String, serde_json::Value>, key: &str) -> String {
+fn prop_str(props: &serde_json::Map<String, serde_json::Value>, key: &str) -> String {
     match props.get(key) {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Number(n)) => n.to_string(),
@@ -674,7 +672,7 @@ fn prop_str(props: &HashMap<String, serde_json::Value>, key: &str) -> String {
     }
 }
 
-fn prop_u32(props: &HashMap<String, serde_json::Value>, key: &str) -> Option<u32> {
+fn prop_u32(props: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<u32> {
     match props.get(key) {
         Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
         Some(serde_json::Value::String(s)) => s.parse::<u32>().ok(),
@@ -682,7 +680,7 @@ fn prop_u32(props: &HashMap<String, serde_json::Value>, key: &str) -> Option<u32
     }
 }
 
-fn prop_bool(props: &HashMap<String, serde_json::Value>, key: &str) -> bool {
+fn prop_bool(props: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
     match props.get(key) {
         Some(serde_json::Value::Bool(b)) => *b,
         Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
@@ -691,8 +689,8 @@ fn prop_bool(props: &HashMap<String, serde_json::Value>, key: &str) -> bool {
 }
 
 fn inherited_prop(
-    node_props: &HashMap<String, serde_json::Value>,
-    device_props: Option<&HashMap<String, serde_json::Value>>,
+    node_props: &serde_json::Map<String, serde_json::Value>,
+    device_props: Option<&serde_json::Map<String, serde_json::Value>>,
     key: &str,
 ) -> String {
     let direct = prop_str(node_props, key);
@@ -702,7 +700,7 @@ fn inherited_prop(
     device_props.map(|dp| prop_str(dp, key)).unwrap_or_default()
 }
 
-fn extract_param_rate(params: &HashMap<String, serde_json::Value>) -> Option<u32> {
+fn extract_param_rate(params: &serde_json::Map<String, serde_json::Value>) -> Option<u32> {
     for key in ["Format", "EnumFormat"] {
         let Some(serde_json::Value::Array(items)) = params.get(key) else {
             continue;
@@ -731,53 +729,67 @@ fn extract_param_rate(params: &HashMap<String, serde_json::Value>) -> Option<u32
     None
 }
 
-#[derive(Deserialize)]
-struct DumpObject {
-    id: u32,
-    #[serde(rename = "type")]
-    obj_type: String,
-    #[serde(default)]
-    info: Option<DumpInfo>,
-}
-
-#[derive(Deserialize)]
-struct DumpInfo {
-    #[serde(default)]
-    props: HashMap<String, serde_json::Value>,
-    #[serde(default)]
-    params: HashMap<String, serde_json::Value>,
-}
-
 pub fn parse_pw_dump_json(json: &str) -> Result<HashMap<String, PwNode>, String> {
-    let objects: Vec<DumpObject> =
+    let objects: Vec<serde_json::Value> =
         serde_json::from_str(json).map_err(|e| format!("pw-dump json: {e}"))?;
-    let mut devices: HashMap<u32, &HashMap<String, serde_json::Value>> = HashMap::new();
+    let empty = serde_json::Map::new();
+    let mut devices: HashMap<u32, &serde_json::Map<String, serde_json::Value>> = HashMap::new();
     for obj in &objects {
-        if obj.obj_type == "PipeWire:Interface:Device"
-            && let Some(info) = &obj.info
+        if obj.get("type").and_then(serde_json::Value::as_str) != Some("PipeWire:Interface:Device")
         {
-            devices.insert(obj.id, &info.props);
+            continue;
+        }
+        let Some(id) = obj
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        if let Some(props) = obj
+            .get("info")
+            .and_then(|i| i.get("props"))
+            .and_then(serde_json::Value::as_object)
+        {
+            devices.insert(id, props);
         }
     }
 
     let mut by_id: HashMap<u32, PwNode> = HashMap::new();
     for obj in &objects {
-        if obj.obj_type != "PipeWire:Interface:Node" {
+        if obj.get("type").and_then(serde_json::Value::as_str) != Some("PipeWire:Interface:Node") {
             continue;
         }
-        let Some(info) = &obj.info else { continue };
-        let node_name = prop_str(&info.props, "node.name");
+        let Some(id) = obj
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(info) = obj.get("info").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let props = info
+            .get("props")
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or(&empty);
+        let params = info
+            .get("params")
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or(&empty);
+        let node_name = prop_str(props, "node.name");
         if node_name.is_empty() {
             continue;
         }
         let device_props =
-            prop_u32(&info.props, "device.id").and_then(|id| devices.get(&id).copied());
+            prop_u32(props, "device.id").and_then(|dev_id| devices.get(&dev_id).copied());
         let description = {
-            let desc = prop_str(&info.props, "node.description");
+            let desc = prop_str(props, "node.description");
             if !desc.is_empty() {
                 desc
             } else {
-                let nick = prop_str(&info.props, "node.nick");
+                let nick = prop_str(props, "node.nick");
                 if !nick.is_empty() {
                     nick
                 } else {
@@ -785,21 +797,21 @@ pub fn parse_pw_dump_json(json: &str) -> Result<HashMap<String, PwNode>, String>
                 }
             }
         };
-        let rate = prop_u32(&info.props, "audio.rate")
+        let rate = prop_u32(props, "audio.rate")
             .filter(|&r| r > 0)
-            .or_else(|| extract_param_rate(&info.params));
+            .or_else(|| extract_param_rate(params));
         by_id.insert(
-            obj.id,
+            id,
             PwNode {
-                node_id: obj.id,
+                node_id: id,
                 node_name,
                 description,
-                media_class: prop_str(&info.props, "media.class"),
-                vendor_id: inherited_prop(&info.props, device_props, "device.vendor.id"),
-                product_id: inherited_prop(&info.props, device_props, "device.product.id"),
-                product_name: inherited_prop(&info.props, device_props, "device.product.name"),
-                card_name: inherited_prop(&info.props, device_props, "alsa.card_name"),
-                serial: inherited_prop(&info.props, device_props, "device.serial"),
+                media_class: prop_str(props, "media.class"),
+                vendor_id: inherited_prop(props, device_props, "device.vendor.id"),
+                product_id: inherited_prop(props, device_props, "device.product.id"),
+                product_name: inherited_prop(props, device_props, "device.product.name"),
+                card_name: inherited_prop(props, device_props, "alsa.card_name"),
+                serial: inherited_prop(props, device_props, "device.serial"),
                 rate,
                 inputs: Vec::new(),
                 outputs: Vec::new(),
@@ -809,24 +821,44 @@ pub fn parse_pw_dump_json(json: &str) -> Result<HashMap<String, PwNode>, String>
     }
 
     for obj in &objects {
-        if obj.obj_type != "PipeWire:Interface:Port" {
+        if obj.get("type").and_then(serde_json::Value::as_str) != Some("PipeWire:Interface:Port") {
             continue;
         }
-        let Some(info) = &obj.info else { continue };
-        let Some(node_id) = prop_u32(&info.props, "node.id") else {
+        let Some(object_id) = obj
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(props) = obj
+            .get("info")
+            .and_then(|i| i.get("props"))
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        if prop_bool(props, "port.control")
+            || prop_str(props, "format.dsp")
+                .to_ascii_lowercase()
+                .contains("midi")
+        {
+            continue;
+        }
+        let Some(node_id) = prop_u32(props, "node.id") else {
             continue;
         };
         let Some(node) = by_id.get_mut(&node_id) else {
             continue;
         };
         let port = PwPort {
-            object_id: obj.id,
-            port_id: prop_u32(&info.props, "port.id").unwrap_or(u32::MAX),
-            name: prop_str(&info.props, "port.name"),
-            channel: prop_str(&info.props, "audio.channel"),
+            object_id,
+            port_id: prop_u32(props, "port.id").unwrap_or(u32::MAX),
+            name: prop_str(props, "port.name"),
+            channel: prop_str(props, "audio.channel"),
         };
-        let direction = prop_str(&info.props, "port.direction");
-        let monitor = prop_bool(&info.props, "port.monitor");
+        let direction = prop_str(props, "port.direction");
+        let monitor = prop_bool(props, "port.monitor");
         if direction == "in" {
             node.inputs.push(port);
         } else if direction == "out" {
@@ -838,12 +870,25 @@ pub fn parse_pw_dump_json(json: &str) -> Result<HashMap<String, PwNode>, String>
         }
     }
 
-    let mut by_name = HashMap::with_capacity(by_id.len());
+    let mut by_name: HashMap<String, PwNode> = HashMap::with_capacity(by_id.len());
     for (_, mut node) in by_id {
         sort_ports(&mut node.inputs);
         sort_ports(&mut node.outputs);
         sort_ports(&mut node.monitors);
-        by_name.insert(node.node_name.clone(), node);
+        let new_rank = (
+            node.media_class.starts_with("Audio/"),
+            node.inputs.len() + node.outputs.len() + node.monitors.len(),
+        );
+        let replace = by_name.get(&node.node_name).is_none_or(|old| {
+            let old_rank = (
+                old.media_class.starts_with("Audio/"),
+                old.inputs.len() + old.outputs.len() + old.monitors.len(),
+            );
+            new_rank > old_rank
+        });
+        if replace {
+            by_name.insert(node.node_name.clone(), node);
+        }
     }
     Ok(by_name)
 }
@@ -866,10 +911,26 @@ pub fn query_graph() -> Result<HashMap<String, PwNode>, String> {
     parse_pw_dump_json(&json)
 }
 
+fn matches_usb_id(raw: &str, expected: u16) -> bool {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u16::from_str_radix(hex, 16).ok() == Some(expected);
+    }
+    trimmed.parse::<u16>().ok() == Some(expected)
+        || u16::from_str_radix(trimmed, 16).ok() == Some(expected)
+}
+
+fn contains_serial(haystack: &str, serial: &str) -> bool {
+    let norm = |s: &str| s.to_ascii_lowercase().replace('-', "_");
+    norm(haystack).contains(&norm(serial))
+}
+
 pub fn is_minifuse_node(node: &PwNode, serial: &str) -> bool {
-    let vendor = node.vendor_id.trim_start_matches("0x");
-    let product = node.product_id.trim_start_matches("0x");
-    let id_match = vendor.eq_ignore_ascii_case("1c75") && product.eq_ignore_ascii_case("af80");
+    let id_match =
+        matches_usb_id(&node.vendor_id, 0x1c75) && matches_usb_id(&node.product_id, 0xaf80);
     let name_match = node.node_name.to_ascii_lowercase().contains("minifuse")
         || node.description.to_ascii_lowercase().contains("minifuse")
         || node.product_name.to_ascii_lowercase().contains("minifuse")
@@ -878,8 +939,8 @@ pub fn is_minifuse_node(node: &PwNode, serial: &str) -> bool {
         return false;
     }
     serial.is_empty()
-        || node.node_name.contains(serial)
-        || node.serial.contains(serial)
+        || contains_serial(&node.node_name, serial)
+        || contains_serial(&node.serial, serial)
         || !node.node_name.contains("usb-")
 }
 
@@ -894,7 +955,7 @@ pub fn list_audio_sinks(graph: &HashMap<String, PwNode>) -> Vec<(String, String)
     sinks
 }
 
-pub fn find_minifuse_source<'a>(
+fn find_minifuse_source_matching<'a>(
     graph: &'a HashMap<String, PwNode>,
     serial: &str,
 ) -> Option<&'a PwNode> {
@@ -908,14 +969,29 @@ pub fn find_minifuse_source<'a>(
         .max_by_key(|node| {
             let low = node.node_name.to_ascii_lowercase();
             let desc = node.description.to_ascii_lowercase();
+            let has_ports = !node.outputs.is_empty() || !node.monitors.is_empty();
             (
+                has_ports,
                 low.contains("__mic__") || desc.contains("mic/line/inst"),
                 !low.contains("line2") && !desc.contains("loopback"),
             )
         })
 }
 
-pub fn find_minifuse_sink<'a>(
+pub fn find_minifuse_source<'a>(
+    graph: &'a HashMap<String, PwNode>,
+    serial: &str,
+) -> Option<&'a PwNode> {
+    find_minifuse_source_matching(graph, serial).or_else(|| {
+        if serial.is_empty() {
+            None
+        } else {
+            find_minifuse_source_matching(graph, "")
+        }
+    })
+}
+
+fn find_minifuse_sink_matching<'a>(
     graph: &'a HashMap<String, PwNode>,
     serial: &str,
 ) -> Option<&'a PwNode> {
@@ -929,11 +1005,26 @@ pub fn find_minifuse_sink<'a>(
         .max_by_key(|node| {
             let low = node.node_name.to_ascii_lowercase();
             let desc = node.description.to_ascii_lowercase();
+            let has_ports = !node.inputs.is_empty();
             (
+                has_ports,
                 low.contains("line1") || desc.contains("direct"),
                 !low.contains("line2") && !desc.contains("loopback"),
             )
         })
+}
+
+pub fn find_minifuse_sink<'a>(
+    graph: &'a HashMap<String, PwNode>,
+    serial: &str,
+) -> Option<&'a PwNode> {
+    find_minifuse_sink_matching(graph, serial).or_else(|| {
+        if serial.is_empty() {
+            None
+        } else {
+            find_minifuse_sink_matching(graph, "")
+        }
+    })
 }
 
 pub fn minifuse_sink_rate() -> Option<u32> {
@@ -1199,5 +1290,83 @@ mod tests {
             .1
             .is_empty()
         );
+    }
+
+    #[test]
+    fn parses_pw_dump_with_null_fields_decimal_ids_serial_fallback_and_non_audio_ports() {
+        let json = r#"[
+            { "id": 1, "type": "PipeWire:Interface:Module", "info": null },
+            { "id": 2, "type": "PipeWire:Interface:Node", "info": { "props": null, "params": null } },
+            { "id": 3, "type": "PipeWire:Interface:Port", "info": { "props": null } },
+            {
+                "id": 5,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "device.vendor.id": 7285,
+                        "device.product.id": 44928
+                    },
+                    "params": null
+                }
+            },
+            {
+                "id": 10,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "device.id": 5,
+                        "node.name": "alsa_output.usb-Arturia_MiniFuse_1-00.analog-stereo",
+                        "node.description": "MiniFuse 1 Analog Stereo",
+                        "media.class": "Audio/Sink"
+                    },
+                    "params": null
+                }
+            },
+            {
+                "id": 11,
+                "type": "PipeWire:Interface:Port",
+                "info": {
+                    "props": {
+                        "node.id": 10,
+                        "port.id": 0,
+                        "port.direction": "in",
+                        "port.name": "control",
+                        "port.control": true
+                    }
+                }
+            },
+            {
+                "id": 12,
+                "type": "PipeWire:Interface:Port",
+                "info": {
+                    "props": {
+                        "node.id": 10,
+                        "port.id": 1,
+                        "port.direction": "in",
+                        "port.name": "midi_in",
+                        "format.dsp": "8 bit raw midi"
+                    }
+                }
+            },
+            {
+                "id": 13,
+                "type": "PipeWire:Interface:Port",
+                "info": {
+                    "props": {
+                        "node.id": 10,
+                        "port.id": 2,
+                        "port.direction": "in",
+                        "port.name": "playback_FL",
+                        "audio.channel": "FL"
+                    }
+                }
+            }
+        ]"#;
+        let graph = parse_pw_dump_json(json).unwrap();
+        let sink = find_minifuse_sink(&graph, "8831400564280731").unwrap();
+        assert_eq!(sink.node_id, 10);
+        assert_eq!(sink.inputs.len(), 1);
+        assert_eq!(sink.inputs[0].name, "playback_FL");
+        assert_eq!(sink.inputs[0].link_target(), "13");
     }
 }

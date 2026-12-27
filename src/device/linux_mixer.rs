@@ -37,7 +37,8 @@ const UNITY: f32 = 16_777_216.0;
 const DEFAULT_BUFFER_FRAMES: usize = 256;
 const DEFAULT_RATE: u32 = 48_000;
 const METER_FLOOR_CENTI_DB: i16 = -12_000;
-const MIXER_PW_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const MIXER_PW_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const MIXER_WAIT_NODES_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 static TARGET_BUFFER_FRAMES: AtomicUsize = AtomicUsize::new(DEFAULT_BUFFER_FRAMES);
 
@@ -357,6 +358,7 @@ impl MixerFilter {
         matrix: Arc<MixerMatrix>,
         alive: Arc<AtomicBool>,
         last_error: Arc<Mutex<Option<String>>>,
+        deadline: Instant,
     ) -> std::result::Result<Self, String> {
         let mon_names = endpoints
             .virtual_sinks
@@ -372,7 +374,9 @@ impl MixerFilter {
             (endpoints.virtual_sources[1], PortKind::Sink, 2),
             (endpoints.virtual_sources[2], PortKind::Sink, 2),
         ];
-        let graph = pipewire::wait_for_nodes(&requirements, Duration::from_millis(1_500))?;
+        let wait_timeout =
+            MIXER_WAIT_NODES_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let graph = pipewire::wait_for_nodes(&requirements, wait_timeout)?;
 
         let (hw_src_node, hw_src_ports) =
             pipewire::resolve_source_ports(&graph, endpoints.hw_source)
@@ -504,7 +508,6 @@ impl MixerFilter {
                 return Err("pw_filter_connect failed".to_owned());
             }
 
-            let deadline = Instant::now() + MIXER_PW_CONNECT_TIMEOUT;
             let my_node_id = loop {
                 if !alive.load(Ordering::Acquire) {
                     let msg = last_error
@@ -868,10 +871,29 @@ impl PipeWireMixer {
                 matrix,
                 alive,
                 last_error,
+                deadline,
             )?;
             mixer.filter = Some(filter);
             Ok(mixer)
         }
+    }
+
+    pub fn recover_in_place(&mut self, serial: &str) -> std::result::Result<(), String> {
+        self.teardown_pipewire();
+        let (hw_sink, hw_source, rate) = find_hardware_endpoints(serial)?;
+        let sinks = VIRTUAL_SINKS.map(|(n, d)| (n.to_owned(), d.to_owned()));
+        let sources = VIRTUAL_SOURCES.map(|(n, d)| (n.to_owned(), d.to_owned()));
+        let fresh = Self::start_with_spec(
+            &hw_sink,
+            &hw_source,
+            &sinks,
+            &sources,
+            rate,
+            target_buffer_frames(),
+            Arc::clone(&self.matrix),
+        )?;
+        *self = fresh;
+        Ok(())
     }
 
     pub fn sync_buffer_frames(&mut self) {
@@ -895,6 +917,7 @@ impl PipeWireMixer {
             virtual_sinks: std::array::from_fn(|i| self.virtual_sink_names[i].as_str()),
             virtual_sources: std::array::from_fn(|i| self.virtual_source_names[i].as_str()),
         };
+        let deadline = Instant::now() + MIXER_PW_CONNECT_TIMEOUT;
         // SAFETY: thread loop lock is not held and `core` outlives the new filter.
         match unsafe {
             MixerFilter::start(
@@ -907,6 +930,7 @@ impl PipeWireMixer {
                 Arc::clone(&self.matrix),
                 Arc::clone(&self.alive),
                 Arc::clone(&self.last_error),
+                deadline,
             )
         } {
             Ok(filter) => {
@@ -927,12 +951,11 @@ impl PipeWireMixer {
     pub fn get(&mut self, property: &mut [u8]) -> Result<()> {
         self.matrix.fill_meters(property)
     }
-}
 
-impl Drop for PipeWireMixer {
-    fn drop(&mut self) {
-        // SAFETY: strict teardown order stops RT callbacks and destroys all
-        // proxies before dropping boxed hooks/state or stopping the thread loop.
+    fn teardown_pipewire(&mut self) {
+        // SAFETY: per pipewire/thread-loop.h, destroy proxies and disconnect
+        // core while locked, unlock and stop the loop thread, then destroy the
+        // context and thread loop itself.
         unsafe {
             if !self.thread_loop.is_null() {
                 (self.api.thread_loop_lock)(self.thread_loop);
@@ -947,19 +970,25 @@ impl Drop for PipeWireMixer {
                     (self.api.core_disconnect)(self.core);
                     self.core = std::ptr::null_mut();
                 }
-                if !self.context.is_null() {
-                    (self.api.context_destroy)(self.context);
-                    self.context = std::ptr::null_mut();
-                }
                 (self.api.thread_loop_unlock)(self.thread_loop);
                 if self.loop_started {
                     (self.api.thread_loop_stop)(self.thread_loop);
                     self.loop_started = false;
                 }
+                if !self.context.is_null() {
+                    (self.api.context_destroy)(self.context);
+                    self.context = std::ptr::null_mut();
+                }
                 (self.api.thread_loop_destroy)(self.thread_loop);
                 self.thread_loop = std::ptr::null_mut();
             }
         }
+    }
+}
+
+impl Drop for PipeWireMixer {
+    fn drop(&mut self) {
+        self.teardown_pipewire();
     }
 }
 
@@ -1240,6 +1269,47 @@ mod tests {
             assert!(
                 audible >= 40_800,
                 "only {audible}/48000 audible samples on {label}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a local PipeWire server"]
+    fn live_pipewire_mixer_cleans_up_on_failed_start() {
+        let pfx = format!("vf_mx_fail_{}", std::process::id());
+        let virtual_sinks = [
+            (format!("{pfx}_main"), "Test Fail Main".to_owned()),
+            (format!("{pfx}_virt34"), "Test Fail Virt34".to_owned()),
+            (format!("{pfx}_virt56"), "Test Fail Virt56".to_owned()),
+            (format!("{pfx}_virt78"), "Test Fail Virt78".to_owned()),
+        ];
+        let virtual_sources = [
+            (format!("{pfx}_mix34"), "Test Fail Mix34".to_owned()),
+            (format!("{pfx}_mix56"), "Test Fail Mix56".to_owned()),
+            (format!("{pfx}_loop78"), "Test Fail Loop78".to_owned()),
+        ];
+        let start = Instant::now();
+        let res = PipeWireMixer::start_with_spec(
+            &format!("{pfx}_missing_sink"),
+            &format!("{pfx}_missing_source"),
+            &virtual_sinks,
+            &virtual_sources,
+            48_000,
+            128,
+            Arc::new(MixerMatrix::default()),
+        );
+        assert!(res.is_err(), "expected failure for nonexistent hardware");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "failed start took {:?}",
+            start.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let graph = pipewire::query_graph().unwrap();
+        for (name, _) in virtual_sinks.iter().chain(virtual_sources.iter()) {
+            assert!(
+                !graph.contains_key(name),
+                "stale virtual node remained in PipeWire graph: {name}"
             );
         }
     }

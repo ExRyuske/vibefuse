@@ -198,12 +198,122 @@ impl Link for KernelUsbLink {
     }
 }
 
+struct MixerSupervisor {
+    mixer: Option<PipeWireMixer>,
+    failures: u32,
+    next_probe: Instant,
+    last_error: Option<String>,
+}
+
+impl MixerSupervisor {
+    fn backoff(failures: u32) -> Duration {
+        const STEPS: [u64; 5] = [5, 10, 20, 40, 60];
+        let idx = failures.saturating_sub(1) as usize;
+        Duration::from_secs(STEPS[idx.min(STEPS.len() - 1)])
+    }
+
+    fn start(serial: &str) -> Self {
+        if !super::linux_mixer::hardware_endpoints_ready(serial) {
+            return Self {
+                mixer: None,
+                failures: 0,
+                next_probe: Instant::now() + Duration::from_secs(2),
+                last_error: None,
+            };
+        }
+        match PipeWireMixer::start(serial) {
+            Ok(mixer) => Self {
+                mixer: Some(mixer),
+                failures: 0,
+                next_probe: Instant::now(),
+                last_error: None,
+            },
+            Err(err) => {
+                eprintln!("PipeWire mixer disabled: {err}");
+                Self {
+                    mixer: None,
+                    failures: 1,
+                    next_probe: Instant::now() + Self::backoff(1),
+                    last_error: Some(err),
+                }
+            }
+        }
+    }
+
+    fn has_mixer(&self) -> bool {
+        self.mixer.is_some()
+    }
+
+    fn set(&mut self, property: &[u8]) -> Result<()> {
+        match &mut self.mixer {
+            Some(mixer) => mixer.set(property),
+            None => Err(Error::new("no software mixer")),
+        }
+    }
+
+    fn get(&mut self, property: &mut [u8]) -> Result<()> {
+        match &mut self.mixer {
+            Some(mixer) => mixer.get(property),
+            None => Err(Error::new("no software mixer")),
+        }
+    }
+
+    fn poll(&mut self, serial: &str) -> Option<bool> {
+        if let Some(mixer) = &mut self.mixer {
+            mixer.sync_buffer_frames();
+            if mixer.is_healthy() {
+                return None;
+            }
+            return match mixer.recover_in_place(serial) {
+                Ok(()) => {
+                    self.failures = 0;
+                    self.last_error = None;
+                    None
+                }
+                Err(err) => {
+                    if self.last_error.as_deref() != Some(err.as_str()) {
+                        eprintln!("PipeWire mixer disabled: {err}");
+                        self.last_error = Some(err);
+                    }
+                    self.mixer = None;
+                    self.failures = self.failures.saturating_add(1);
+                    self.next_probe = Instant::now() + Self::backoff(self.failures);
+                    Some(false)
+                }
+            };
+        }
+        if Instant::now() < self.next_probe {
+            return None;
+        }
+        if !super::linux_mixer::hardware_endpoints_ready(serial) {
+            self.next_probe = Instant::now() + Duration::from_secs(2);
+            return None;
+        }
+        match PipeWireMixer::start(serial) {
+            Ok(mixer) => {
+                self.mixer = Some(mixer);
+                self.failures = 0;
+                self.last_error = None;
+                Some(true)
+            }
+            Err(err) => {
+                if self.last_error.as_deref() != Some(err.as_str()) {
+                    eprintln!("PipeWire mixer disabled: {err}");
+                    self.last_error = Some(err);
+                }
+                self.failures = self.failures.saturating_add(1);
+                self.next_probe = Instant::now() + Self::backoff(self.failures);
+                None
+            }
+        }
+    }
+}
+
 pub struct KernelUsbDevice {
     path: PathBuf,
     link: KernelUsbLink,
     info: DeviceInfo,
-    mixer: Option<PipeWireMixer>,
-    last_mixer_probe: Instant,
+    mixer: MixerSupervisor,
 }
 
 impl Device for KernelUsbDevice {
@@ -219,16 +329,8 @@ impl Device for KernelUsbDevice {
         self.path.exists()
     }
 
-    fn needs_reconnect(&mut self) -> bool {
-        if let Some(mixer) = &mut self.mixer {
-            mixer.sync_buffer_frames();
-            return !mixer.is_healthy();
-        }
-        if self.last_mixer_probe.elapsed() >= Duration::from_secs(2) {
-            self.last_mixer_probe = Instant::now();
-            return super::linux_mixer::hardware_endpoints_ready(&self.info.serial);
-        }
-        false
+    fn poll_mixer(&mut self) -> Option<bool> {
+        self.mixer.poll(&self.info.serial)
     }
 
     fn session(&mut self, f: &mut dyn FnMut(&dyn Link) -> Result<()>) -> Result<()> {
@@ -244,21 +346,15 @@ impl Device for KernelUsbDevice {
     }
 
     fn has_mixer(&self) -> bool {
-        self.mixer.is_some()
+        self.mixer.has_mixer()
     }
 
     fn mixer_set(&mut self, property: &[u8]) -> Result<()> {
-        match &mut self.mixer {
-            Some(mixer) => mixer.set(property),
-            None => Err(Error::new("no software mixer")),
-        }
+        self.mixer.set(property)
     }
 
     fn mixer_get(&mut self, property: &mut [u8]) -> Result<()> {
-        match &mut self.mixer {
-            Some(mixer) => mixer.get(property),
-            None => Err(Error::new("no software mixer")),
-        }
+        self.mixer.get(property)
     }
 }
 
@@ -319,15 +415,12 @@ impl Bus for LibusbBus {
             }
             match KernelUsbLink::open(&path) {
                 Ok((link, info)) => {
-                    let mixer = PipeWireMixer::start(&info.serial)
-                        .map_err(|err| eprintln!("PipeWire mixer disabled: {err}"))
-                        .ok();
+                    let mixer = MixerSupervisor::start(&info.serial);
                     return Ok(Found::Audio(Box::new(KernelUsbDevice {
                         path,
                         link,
                         info,
                         mixer,
-                        last_mixer_probe: Instant::now(),
                     })));
                 }
                 Err(err) if matches!(err.raw_os_error(), Some(EACCES | EPERM)) => {
@@ -349,9 +442,7 @@ impl Bus for LibusbBus {
                     let mut probe = [0u8; protocol::STATE_BYTES];
                     match dev.handle.get(protocol::REQ_GET_STATE, 0, &mut probe) {
                         Ok(_) => {
-                            dev.mixer = PipeWireMixer::start(&dev.info.serial)
-                                .map_err(|err| eprintln!("PipeWire mixer disabled: {err}"))
-                                .ok();
+                            dev.mixer = MixerSupervisor::start(&dev.info.serial);
                             Ok(Found::Audio(Box::new(dev)))
                         }
                         Err(err)
@@ -410,8 +501,7 @@ fn bcd(version: rusb::Version) -> u16 {
 pub struct LibusbDevice {
     handle: rusb::DeviceHandle<rusb::Context>,
     info: DeviceInfo,
-    mixer: Option<PipeWireMixer>,
-    last_mixer_probe: Instant,
+    mixer: MixerSupervisor,
 }
 
 impl LibusbDevice {
@@ -435,8 +525,12 @@ impl LibusbDevice {
         Ok(Self {
             handle,
             info,
-            mixer: None,
-            last_mixer_probe: Instant::now(),
+            mixer: MixerSupervisor {
+                mixer: None,
+                failures: 0,
+                next_probe: Instant::now(),
+                last_error: None,
+            },
         })
     }
 }
@@ -459,16 +553,8 @@ impl Device for LibusbDevice {
         })
     }
 
-    fn needs_reconnect(&mut self) -> bool {
-        if let Some(mixer) = &mut self.mixer {
-            mixer.sync_buffer_frames();
-            return !mixer.is_healthy();
-        }
-        if self.last_mixer_probe.elapsed() >= Duration::from_secs(2) {
-            self.last_mixer_probe = Instant::now();
-            return super::linux_mixer::hardware_endpoints_ready(&self.info.serial);
-        }
-        false
+    fn poll_mixer(&mut self) -> Option<bool> {
+        self.mixer.poll(&self.info.serial)
     }
 
     fn session(&mut self, f: &mut dyn FnMut(&dyn Link) -> Result<()>) -> Result<()> {
@@ -484,21 +570,15 @@ impl Device for LibusbDevice {
     }
 
     fn has_mixer(&self) -> bool {
-        self.mixer.is_some()
+        self.mixer.has_mixer()
     }
 
     fn mixer_set(&mut self, property: &[u8]) -> Result<()> {
-        match &mut self.mixer {
-            Some(mixer) => mixer.set(property),
-            None => Err(Error::new("no software mixer")),
-        }
+        self.mixer.set(property)
     }
 
     fn mixer_get(&mut self, property: &mut [u8]) -> Result<()> {
-        match &mut self.mixer {
-            Some(mixer) => mixer.get(property),
-            None => Err(Error::new("no software mixer")),
-        }
+        self.mixer.get(property)
     }
 }
 
